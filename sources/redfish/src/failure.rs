@@ -193,7 +193,7 @@ impl ClassifyError for LinkError {
     }
 }
 
-fn schema_mismatch() -> AcquisitionFailure {
+pub(crate) fn schema_mismatch() -> AcquisitionFailure {
     AcquisitionFailure::new(AcquisitionFailureClass::Protocol)
         .with_retryable(false)
         .with_detail("Redfish response did not match its schema")

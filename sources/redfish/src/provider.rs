@@ -17,10 +17,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use nv_redfish::core::odata::ODataType;
 use nv_redfish::core::EntityTypeRef;
 use nv_redfish::core::NavProperty;
 use nv_redfish::core::ODataETag;
 use nv_redfish::core::ODataId;
+use nv_redfish::core::Raw;
 use nv_redfish::schema::chassis::Chassis;
 use nv_redfish::schema::log_entry::LogEntry;
 use nv_redfish::schema::log_service::LogService;
@@ -54,7 +56,9 @@ use nv_telemetry_source::AcquisitionParts;
 use nv_telemetry_source::ProjectionIssue;
 use nv_telemetry_source::ProviderDeclaration;
 use serde::Deserialize;
+use serde_json::Value;
 
+use crate::failure::schema_mismatch;
 use crate::failure::ClassifyError;
 use crate::projection::project_chassis;
 use crate::projection::project_log_entry;
@@ -330,6 +334,67 @@ impl sealed::Sealed for SensorKind {
     ) -> impl Future<Output = Result<AcquisitionParts, AcquisitionFailure>> + Send {
         perform(read)
     }
+}
+
+impl<T: RedfishTransport> RedfishService<T> {
+    /// Reads one sensor at a service-relative URI and returns its repaired JSON.
+    ///
+    /// The service requests the sensor with 1 transport GET after platform
+    /// discovery. When the platform is unknown, the service reads the service
+    /// root before requesting the sensor. The repaired document must declare
+    /// a versioned Sensor `@odata.type` and decode as a Redfish Sensor.
+    /// The JSON preserves the repaired document's fields and values, including
+    /// `@odata.id` and vendor enum values. Omitted optional fields stay absent.
+    /// A property-selecting `$select` query must retain `Id` and `Name`.
+    ///
+    /// The caller selects the URI and admits the call under its endpoint
+    /// policy, including any service-root request. The caller owns scheduling,
+    /// concurrency, circuit breaking, retries, and outcome reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns a classified acquisition failure when a request or Sensor
+    /// validation fails.
+    pub async fn read_sensor_source(&self, uri: &str) -> Result<Value, AcquisitionFailure> {
+        let bmc = self.compat().await?;
+        let target = ODataId::from(uri.to_owned());
+
+        let document = bmc
+            .get::<Raw>(&target)
+            .await
+            .map_err(|error| error.classify())?;
+
+        let json = document.value();
+
+        // The generated Sensor model leaves @odata.type to the caller.
+        if !ODataType::parse_from(json)
+            .as_ref()
+            .is_some_and(is_sensor_resource_type)
+        {
+            return Err(schema_mismatch());
+        }
+
+        Sensor::deserialize(json).map_err(|_| schema_mismatch())?;
+
+        Ok(Arc::try_unwrap(document)
+            .map_or_else(|document| document.value().clone(), Raw::into_value))
+    }
+}
+
+fn is_sensor_resource_type(kind: &ODataType<'_>) -> bool {
+    let ["Sensor", version] = kind.namespace.as_slice() else {
+        return false;
+    };
+
+    let Some(version) = version.strip_prefix('v') else {
+        return false;
+    };
+
+    let mut components = version.split('_');
+
+    kind.type_name == "Sensor"
+        && components.clone().count() == 3
+        && components.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 impl Fetch for SensorKind {
