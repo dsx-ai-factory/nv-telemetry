@@ -1,20 +1,18 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The sensor corpus, replayed: each fixture is one device answer, and each
-//! test asserts *both* the batches and the exact issue list — a projection
-//! that silently dropped a field would pass any test that checked only one.
-//!
-//! The mock runs typed decode inside `Bmc::get`, exactly the seam the real
-//! transport presents, so a fixture exercises decode plus projection.
-//! Raw-bytes leniency belongs to nv-redfish's own tests.
+//! Sensor fixtures exercise both the source document and normalized observations.
+//! The fixtures pass through the provider's transport, platform repairs, and
+//! schema decoding. Projection tests check the batches and the exact issue list.
 
 mod support;
 
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use nv_redfish_bmc_mock::Bmc;
 use nv_redfish_bmc_mock::Expect;
+use nv_redfish_bmc_mock::ExpectedRequest;
 use nv_telemetry_model::Accumulation;
 use nv_telemetry_model::Completeness;
 use nv_telemetry_model::Coverage;
@@ -34,10 +32,16 @@ use nv_telemetry_model::Subject;
 use nv_telemetry_model::Timestamp;
 use nv_telemetry_model::Value;
 use nv_telemetry_model::ValueRange;
+use nv_telemetry_redfish::EventFrames;
+use nv_telemetry_redfish::RedfishService;
+use nv_telemetry_redfish::RedfishTransport;
 use nv_telemetry_redfish::SensorRead;
+use nv_telemetry_redfish::TransportFault;
 use nv_telemetry_source::acquire as run_acquisition;
 use nv_telemetry_source::Acquired;
+use nv_telemetry_source::AcquisitionFailureClass;
 use nv_telemetry_source::ProjectionIssue;
+use serde_json::Value as Json;
 
 const URI: &str = "/redfish/v1/Chassis/1U/Sensors/CPU1Temp";
 
@@ -61,6 +65,227 @@ async fn acquire(uri: &str, fixture: &str) -> Acquired {
     run_acquisition(&read, at())
         .await
         .expect("the device answered")
+}
+
+struct RecordingTransport {
+    inner: support::MockTransport,
+    gets: Arc<Mutex<Vec<String>>>,
+}
+
+impl RedfishTransport for RecordingTransport {
+    async fn get(&self, uri: &str) -> Result<Json, TransportFault> {
+        self.gets.lock().expect("not poisoned").push(uri.to_owned());
+        self.inner.get(uri).await
+    }
+
+    async fn events(
+        &self,
+        uri: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<EventFrames, TransportFault> {
+        self.inner.events(uri, last_event_id).await
+    }
+}
+
+#[tokio::test]
+async fn source_reads_preserve_response_fields_and_make_one_sensor_get_each() {
+    let request_uri = "/redfish/v1/Chassis/1U/Sensors/Alias?$select=*";
+    let root_uri = "/redfish/v1";
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+
+    bmc.expect(Expect::get(
+        root_uri,
+        include_str!("fixtures/logs/service-root.json"),
+    ));
+
+    let gets = Arc::new(Mutex::new(Vec::new()));
+
+    let service = Arc::new(RedfishService::new(RecordingTransport {
+        inner: support::MockTransport::scripted(&bmc),
+        gets: Arc::clone(&gets),
+    }));
+
+    let mut expected_gets = vec![root_uri];
+
+    for fixture in [
+        include_str!("fixtures/sensor/nominal.json"),
+        include_str!("fixtures/sensor/energy-with-reset.json"),
+        include_str!("fixtures/sensor/unknown-reading-type.json"),
+        include_str!("fixtures/sensor/bare-minimum.json"),
+    ] {
+        bmc.expect(Expect::get(request_uri, fixture));
+        let expected: Json = serde_json::from_str(fixture).expect("a sensor fixture");
+
+        let source = service
+            .read_sensor_source(request_uri)
+            .await
+            .expect("a decoded sensor");
+
+        assert_eq!(source, expected);
+
+        expected_gets.push(request_uri);
+        assert_eq!(*gets.lock().expect("not poisoned"), expected_gets);
+    }
+
+    bmc.expect(Expect::get(
+        URI,
+        include_str!("fixtures/sensor/nominal.json"),
+    ));
+
+    let acquisition = SensorRead::new(endpoint(), URI, service);
+
+    let acquired = run_acquisition(&acquisition, at())
+        .await
+        .expect("a normalized sensor observation");
+
+    expected_gets.push(URI);
+
+    assert_eq!(*gets.lock().expect("not poisoned"), expected_gets);
+
+    assert_eq!(
+        acquired.batches(),
+        [
+            readings_batch(nominal_descriptor(), Some(nominal_sample())),
+            states_batch(nominal_states()),
+        ]
+    );
+
+    assert!(acquired.issues().is_empty());
+}
+
+#[tokio::test]
+async fn source_read_returns_the_platform_repaired_document() {
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+
+    let mut sensor: Json = serde_json::from_str(include_str!("fixtures/sensor/bare-minimum.json"))
+        .expect("a sensor fixture");
+
+    let inventory: Json = serde_json::from_str(include_str!(
+        "fixtures/firmware/item-dell-release-date.json"
+    ))
+    .expect("a firmware inventory fixture");
+
+    sensor["Oem"]["Dell"] = inventory;
+    bmc.expect(Expect::get(URI, &sensor));
+
+    let service = support::platform(
+        &bmc,
+        include_str!("fixtures/firmware/service-root-dell.json"),
+    );
+
+    // The Dell repair removes the invalid date from the typed OEM object.
+    sensor["Oem"]["Dell"]
+        .as_object_mut()
+        .expect("an inventory resource")
+        .remove("ReleaseDate");
+
+    let source = service
+        .read_sensor_source(URI)
+        .await
+        .expect("a decoded sensor");
+
+    assert_eq!(source, sensor);
+}
+
+#[tokio::test]
+async fn source_read_classifies_a_sensor_get_rejected_by_the_bmc() {
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+    let service = support::service(&bmc);
+
+    bmc.expect(Expect {
+        request: ExpectedRequest::Get {
+            id: URI.to_owned().into(),
+        },
+        response: Err(nv_redfish_bmc_mock::Error::HttpStatus(401)),
+    });
+
+    let failure = service
+        .read_sensor_source(URI)
+        .await
+        .expect_err("the BMC rejected the sensor request");
+
+    assert_eq!(failure.class(), AcquisitionFailureClass::Authentication);
+    assert_eq!(failure.retryable(), Some(false));
+    assert_eq!(failure.detail(), Some("HTTP 401"));
+}
+
+#[tokio::test]
+async fn source_read_classifies_a_sensor_with_an_invalid_reading() {
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+
+    let mut sensor: Json = serde_json::from_str(include_str!("fixtures/sensor/nominal.json"))
+        .expect("a sensor fixture");
+
+    sensor["Reading"] = Json::String("invalid".into());
+
+    bmc.expect(Expect::get(URI, sensor));
+    let service = support::service(&bmc);
+
+    let failure = service
+        .read_sensor_source(URI)
+        .await
+        .expect_err("Reading is not a number");
+
+    assert_eq!(failure.class(), AcquisitionFailureClass::Protocol);
+    assert_eq!(failure.retryable(), Some(false));
+
+    assert_eq!(
+        failure.detail(),
+        Some("Redfish response did not match its schema")
+    );
+}
+
+#[tokio::test]
+async fn source_read_rejects_a_chassis_at_the_sensor_uri() {
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+
+    bmc.expect(Expect::get(
+        URI,
+        include_str!("fixtures/chassis/bare-minimum.json"),
+    ));
+
+    let service = support::service(&bmc);
+
+    let failure = service
+        .read_sensor_source(URI)
+        .await
+        .expect_err("a Chassis is not a Sensor");
+
+    assert_eq!(failure.class(), AcquisitionFailureClass::Protocol);
+}
+
+#[tokio::test]
+async fn source_read_requires_a_versioned_sensor_type() {
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+    let service = support::service(&bmc);
+
+    for annotation in [
+        Some("#Sensor.Other.Sensor"),
+        Some("#Sensor.v1_2.Sensor"),
+        Some("#Sensor.v1_a_0.Sensor"),
+        None,
+    ] {
+        let mut sensor: Json =
+            serde_json::from_str(include_str!("fixtures/sensor/bare-minimum.json"))
+                .expect("a sensor fixture");
+
+        let fields = sensor.as_object_mut().expect("a sensor object");
+
+        if let Some(annotation) = annotation {
+            fields.insert("@odata.type".to_owned(), Json::from(annotation));
+        } else {
+            fields.remove("@odata.type");
+        }
+
+        bmc.expect(Expect::get(URI, sensor));
+
+        let failure = service
+            .read_sensor_source(URI)
+            .await
+            .expect_err("the reply must identify a versioned Sensor type");
+
+        assert_eq!(failure.class(), AcquisitionFailureClass::Protocol);
+    }
 }
 
 fn subject() -> Subject {
@@ -558,8 +783,6 @@ async fn a_bare_sensor_is_a_signal_that_exists_and_nothing_more() {
 
 #[tokio::test]
 async fn a_transport_failure_is_classified_never_a_batch() {
-    use nv_telemetry_source::AcquisitionFailureClass;
-
     let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
     // No expectation queued: the mock fails the GET, standing in for any
     // transport failure. A mock error is a harness fault, hence Internal.

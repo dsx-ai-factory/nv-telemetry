@@ -196,10 +196,8 @@ rejected or demoted.
 A capability probe is a request against a device, so it is subject to the same
 admission control as any acquisition: it runs as a dispatcher task under the
 endpoint's concurrency limits, rate budget, and breakers, and carries its own
-request class. Nothing in the library issues an unscheduled request. Without
-this, a fleet-wide restart or a wave of TTL expiries would probe every endpoint
-at once, which is exactly the burst the dispatcher exists to smooth, and probes
-would evade the breaker that an unreachable endpoint has already tripped.
+request class. Dispatcher admission limits probe bursts after fleet-wide
+restarts or TTL expiries.
 
 Planning is therefore asynchronous rather than a single blocking pass. When a
 need has no cached capability result, the planner emits a probe task and leaves
@@ -371,12 +369,11 @@ meet their collection freshness requirements.
 
 ## Acquisition contract
 
-A source is deliberately small. It:
+A source used by the collector has 3 responsibilities.
 
-1. builds a request or subscription from endpoint access;
-2. parses protocol data into the shared observation model;
-3. classifies acquisition failures sufficiently for dispatcher and planner
-   policy.
+1. Build a request or subscription from endpoint access.
+2. Parse protocol data into the shared observation model.
+3. Classify acquisition failures for dispatcher and planner policy.
 
 It does not choose cadence, retry itself, publish to a sink, derive health, or
 update external state.
@@ -388,6 +385,19 @@ each domain while retaining common endpoint, origin, and timing metadata.
 Each source crate owns its transport decoding. Redfish JSON is decoded inside
 the Redfish source with whatever machinery suits JSON; none of it reaches the
 data plane, which has no JSON or protocol dependencies.
+
+### Direct Redfish reads
+
+An embedder that manages its own Redfish polling can pass an already selected
+sensor URI to `RedfishService::read_sensor_source`. The embedder admits each
+call, including any service-root read for platform discovery, under its
+endpoint policy. The embedder owns scheduling, concurrency, circuit breaking,
+retries, and outcome reporting.
+
+Reuse one `RedfishService` per endpoint to share platform discovery across
+reads. The method returns repaired Redfish JSON for the embedder's own use.
+Observation batches and acquisition status are outputs of the managed
+collection path.
 
 ## Data contract
 
@@ -1090,7 +1100,7 @@ proto-described source is small.
 
 ## Streamed acquisition placement
 
-Polled work maps directly to dispatcher tasks. A stream is a long-lived
+The collector runs polls as dispatcher tasks. A stream is a long-lived
 connection rather than a request and a response, so it could sit either as a
 stream-read adapter inside the dispatcher graph or beside the dispatcher with
 its connection attempts admitted through it. Redfish server-sent events took
