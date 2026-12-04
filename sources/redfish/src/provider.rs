@@ -10,6 +10,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
@@ -45,6 +46,8 @@ use nv_telemetry_model::Origin;
 use nv_telemetry_model::Payload;
 use nv_telemetry_model::Reading;
 use nv_telemetry_model::Readings;
+use nv_telemetry_model::SignalDescriptor;
+use nv_telemetry_model::SignalKey;
 use nv_telemetry_model::StateObservation;
 use nv_telemetry_model::States;
 use nv_telemetry_model::Subject;
@@ -409,61 +412,144 @@ impl Fetch for SensorKind {
         B: Bmc,
         B::Error: ClassifyError,
     {
-        let sensor = bmc
-            .get::<Sensor>(target)
-            .await
-            .map_err(|error| error.classify())?;
-        let parts = project_sensor(&sensor, location).map_err(|error| internal_bug(&error))?;
-        assemble_sensor(parts).map_err(|error| internal_bug(&error))
+        let projected = read_document::<B, Self>(bmc, target, location).await?;
+        assemble(projected).map_err(|error| internal_bug(&error))
     }
 }
 
-/// A readings batch when a descriptor exists (zero or one sample — a
-/// descriptor with no sample is the null-reading story, and the sample-key
-/// rule holds trivially), a states batch when there are observations, and
-/// no batch at all otherwise.
-fn assemble_sensor(parts: SensorParts) -> Result<AcquisitionParts, Invalid> {
+impl Document for SensorKind {
+    type Resource = Sensor;
+
+    fn project_resource(sensor: &Sensor, location: &str) -> Result<Projected, AcquisitionFailure> {
+        let parts = project_sensor(sensor, location).map_err(|error| internal_bug(&error))?;
+        let SensorParts {
+            signal_descriptors,
+            readings,
+            state_observations,
+            inventory_items,
+            mut issues,
+        } = parts;
+        // Kind, accumulation, and the inventory's reading type all read
+        // `ReadingType`: one unknown value is one issue.
+        let mut seen = Vec::with_capacity(issues.len());
+        issues.retain(|issue| {
+            let first = !seen.contains(issue);
+            if first {
+                seen.push(issue.clone());
+            }
+            first
+        });
+        Ok(Projected {
+            descriptors: signal_descriptors,
+            readings,
+            states: state_observations,
+            items: inventory_items,
+            issues,
+        })
+    }
+}
+
+/// What one document projected to, before batches are assembled. Every
+/// per-document kind lands here, so one document and a set of them
+/// ([`crate::set::ReadSet`]) assemble alike.
+#[derive(Debug, Default)]
+pub(crate) struct Projected {
+    pub(crate) descriptors: Vec<SignalDescriptor>,
+    pub(crate) readings: Vec<Reading>,
+    pub(crate) states: Vec<StateObservation>,
+    pub(crate) items: Vec<InventoryItem>,
+    pub(crate) issues: Vec<ProjectionIssue>,
+}
+
+impl Projected {
+    /// Whom the document's outputs describe: one subject per document.
+    pub(crate) fn subject(&self) -> Option<&Subject> {
+        self.descriptors
+            .first()
+            .map(|descriptor| descriptor.key().subject())
+            .or_else(|| self.readings.first().map(|reading| reading.key().subject()))
+            .or_else(|| self.states.first().map(StateObservation::subject))
+            .or_else(|| self.items.first().map(InventoryItem::subject))
+    }
+}
+
+/// What one document of a kind is and projects to: the unit a single read,
+/// a set read, and a collection walk all handle.
+pub(crate) trait Document {
+    /// The schema type the document decodes to.
+    type Resource: EntityTypeRef + for<'de> Deserialize<'de> + Send + Sync + 'static;
+
+    /// Projects one decoded document, located at the requested `location`.
+    fn project_resource(
+        resource: &Self::Resource,
+        location: &str,
+    ) -> Result<Projected, AcquisitionFailure>;
+}
+
+/// GET the document at `target` and project it.
+pub(crate) async fn read_document<B, K>(
+    bmc: &B,
+    target: &ODataId,
+    location: &str,
+) -> Result<Projected, AcquisitionFailure>
+where
+    B: Bmc,
+    B::Error: ClassifyError,
+    K: Document,
+{
+    let resource = bmc
+        .get::<K::Resource>(target)
+        .await
+        .map_err(|error| error.classify())?;
+    K::project_resource(&resource, location)
+}
+
+/// A readings batch when a descriptor exists (a descriptor with no sample
+/// is the null-reading story, and the sample-key rule holds trivially), an
+/// inventory batch when an item emitted, a states batch when there are
+/// observations, and no batch at all otherwise.
+pub(crate) fn assemble(projected: Projected) -> Result<AcquisitionParts, Invalid> {
     let mut payloads = Vec::new();
     let coverage = partial_coverage()?;
     // Samples without descriptors cannot be silently dropped: either the
     // payload builder accepts them or its refusal surfaces as the residual
     // tier — never a reading that vanishes.
-    if !parts.signal_descriptors.is_empty() || !parts.readings.is_empty() {
+    if !projected.descriptors.is_empty() || !projected.readings.is_empty() {
         // `SensorResetTime` dates peaks and averages too; only a running
         // total's start is carried.
-        let descriptors = &parts.signal_descriptors;
-        let samples = parts
+        let cumulative: HashSet<&SignalKey> = projected
+            .descriptors
+            .iter()
+            .filter(|descriptor| descriptor.accumulation() == Some(Accumulation::Cumulative))
+            .map(SignalDescriptor::key)
+            .collect();
+        let samples = projected
             .readings
             .into_iter()
             .map(|reading| {
-                let cumulative = descriptors.iter().any(|descriptor| {
-                    descriptor.key() == reading.key()
-                        && descriptor.accumulation() == Some(Accumulation::Cumulative)
-                });
-                if cumulative {
+                if cumulative.contains(reading.key()) {
                     Ok(reading)
                 } else {
                     without_accumulation_start(reading)
                 }
             })
             .collect::<Result<_, Invalid>>()?;
+        drop(cumulative);
         let readings = Readings::builder()
-            .descriptors(parts.signal_descriptors)
+            .descriptors(projected.descriptors)
             .samples(samples)
             .build()?;
         payloads.push((coverage.clone(), Payload::Readings(readings)));
     }
-    if !parts.state_observations.is_empty() {
-        let states = States::builder()
-            .observations(parts.state_observations)
-            .build()?;
+    if !projected.items.is_empty() {
+        let inventory = Inventory::builder().items(projected.items).build()?;
+        payloads.push((coverage.clone(), Payload::Inventory(inventory)));
+    }
+    if !projected.states.is_empty() {
+        let states = States::builder().observations(projected.states).build()?;
         payloads.push((coverage, Payload::States(states)));
     }
-    // Kind and accumulation both read `ReadingType`: one unknown value is
-    // one issue.
-    let mut issues = parts.issues;
-    issues.dedup();
-    Ok(AcquisitionParts::new(payloads, issues))
+    Ok(AcquisitionParts::new(payloads, projected.issues))
 }
 
 fn without_accumulation_start(reading: Reading) -> Result<Reading, Invalid> {
@@ -514,31 +600,30 @@ impl Fetch for ChassisKind {
         B: Bmc,
         B::Error: ClassifyError,
     {
-        let chassis = bmc
-            .get::<Chassis>(target)
-            .await
-            .map_err(|error| error.classify())?;
-        let parts = project_chassis(&chassis, location).map_err(|error| internal_bug(&error))?;
-        assemble_chassis(parts).map_err(|error| internal_bug(&error))
+        let projected = read_document::<B, Self>(bmc, target, location).await?;
+        assemble(projected).map_err(|error| internal_bug(&error))
     }
 }
 
-/// An inventory batch when the item emitted, a states batch when there are
-/// observations, and no batch at all otherwise.
-fn assemble_chassis(parts: ChassisParts) -> Result<AcquisitionParts, Invalid> {
-    let mut payloads = Vec::new();
-    let coverage = partial_coverage()?;
-    if !parts.inventory_items.is_empty() {
-        let inventory = Inventory::builder().items(parts.inventory_items).build()?;
-        payloads.push((coverage.clone(), Payload::Inventory(inventory)));
+impl Document for ChassisKind {
+    type Resource = Chassis;
+
+    fn project_resource(
+        chassis: &Chassis,
+        location: &str,
+    ) -> Result<Projected, AcquisitionFailure> {
+        let ChassisParts {
+            inventory_items,
+            state_observations,
+            issues,
+        } = project_chassis(chassis, location).map_err(|error| internal_bug(&error))?;
+        Ok(Projected {
+            items: inventory_items,
+            states: state_observations,
+            issues,
+            ..Projected::default()
+        })
     }
-    if !parts.state_observations.is_empty() {
-        let states = States::builder()
-            .observations(parts.state_observations)
-            .build()?;
-        payloads.push((coverage, Payload::States(states)));
-    }
-    Ok(AcquisitionParts::new(payloads, parts.issues))
 }
 
 /// Walk the update service's firmware inventory: GET the service, its
@@ -606,84 +691,102 @@ impl Fetch for FirmwareKind {
                     .with_detail("update service has no firmware inventory"),
             );
         };
-        let walk = walk_firmware(bmc, collection.id(), WalkBudget::DEFAULT, started).await?;
-        assemble_firmware(walk, scope).map_err(|error| internal_bug(&error))
+        let walk = walk_members::<B, FirmwareComponent>(
+            bmc,
+            collection.id(),
+            WalkBudget::DEFAULT,
+            started,
+        )
+        .await?;
+        assemble_population(walk, scope).map_err(|error| internal_bug(&error))
     }
 }
 
-/// What a firmware walk read: every member's item and states, issues in
-/// collection order, and whether the batch may claim the whole collection.
-struct FirmwareWalk {
-    items: Vec<InventoryItem>,
-    states: Vec<StateObservation>,
-    issues: Vec<ProjectionIssue>,
-    complete: bool,
-    /// Where each member id was first listed.
-    listed: HashMap<ODataId, usize>,
-    /// Where each subject was first taken from; the batch admits a subject
-    /// once.
-    identities: HashMap<Subject, usize>,
-}
+/// One firmware component of the update service's inventory.
+struct FirmwareComponent;
 
-impl FirmwareWalk {
-    fn new() -> Self {
-        Self {
-            items: Vec::new(),
-            states: Vec::new(),
-            issues: Vec::new(),
-            complete: true,
-            listed: HashMap::new(),
-            identities: HashMap::new(),
-        }
-    }
+impl Document for FirmwareComponent {
+    type Resource = SoftwareInventory;
 
-    /// Reads and projects the member at `index`, or records why it did not.
-    async fn visit<B>(
-        &mut self,
-        bmc: &B,
-        index: usize,
-        member: &NavProperty<SoftwareInventory>,
-    ) -> Result<(), AcquisitionFailure>
-    where
-        B: Bmc,
-        B::Error: ClassifyError,
-    {
-        match self.listed.entry(member.id().clone()) {
-            Entry::Occupied(first) => {
-                self.issues.push(ProjectionIssue::invalid(
-                    format!("Members[{index}]"),
-                    format!("member listed twice, first at Members[{}]", first.get()),
-                ));
-                return Ok(());
-            }
-            Entry::Vacant(slot) => {
-                slot.insert(index);
-            }
-        }
-        let item = match member.get(bmc).await {
-            Ok(item) => item,
-            Err(error) => {
-                self.issues
-                    .push(member_disposition(index, error.classify())?);
-                self.complete = false;
-                return Ok(());
-            }
-        };
-        let location = member.id().to_string();
+    fn project_resource(
+        item: &SoftwareInventory,
+        location: &str,
+    ) -> Result<Projected, AcquisitionFailure> {
         let parts =
-            project_software_inventory(&item, &location).map_err(|error| internal_bug(&error))?;
-        if let Some(subject) = parts
-            .inventory_items
-            .first()
-            .map(|item| item.subject().clone())
-        {
-            match self.identities.entry(subject) {
+            project_software_inventory(item, location).map_err(|error| internal_bug(&error))?;
+        Ok(Projected {
+            items: parts.inventory_items,
+            states: parts.state_observations,
+            issues: parts.issues,
+            ..Projected::default()
+        })
+    }
+}
+
+/// What the members or targets read so far projected to, and where each
+/// identity was first taken from: a batch admits a subject once.
+pub(crate) struct Merged {
+    /// Where element issues are rooted: `Members` for a walk, `Targets` for
+    /// a set.
+    segment: &'static str,
+    /// What one element is called in a refusal.
+    noun: &'static str,
+    pub(crate) projected: Projected,
+    identities: HashMap<Subject, usize>,
+    /// Whether every element was read and admitted.
+    pub(crate) whole: bool,
+}
+
+impl Merged {
+    pub(crate) fn new(segment: &'static str, noun: &'static str) -> Self {
+        Self {
+            segment,
+            noun,
+            projected: Projected::default(),
+            identities: HashMap::new(),
+            whole: true,
+        }
+    }
+
+    /// Records the element at `index` as not read.
+    pub(crate) fn record(&mut self, index: usize, failure: &AcquisitionFailure) {
+        self.projected.issues.push(ProjectionIssue::invalid(
+            format!("{}[{index}]", self.segment),
+            format!(
+                "{} not read ({:?}): {}",
+                self.noun,
+                failure.class(),
+                failure.detail().unwrap_or("no detail")
+            ),
+        ));
+        self.whole = false;
+    }
+
+    /// The element at `index`: merged, or recorded when the device would not
+    /// serve it or it claims an earlier element's identity. Any other failure
+    /// ends the acquisition.
+    pub(crate) fn absorb(
+        &mut self,
+        index: usize,
+        projected: Result<Projected, AcquisitionFailure>,
+    ) -> Result<(), AcquisitionFailure> {
+        let at = format!("{}[{index}]", self.segment);
+        let projected = match projected {
+            Ok(projected) => projected,
+            Err(failure) if failure.class().is_device_answer() => {
+                self.record(index, &failure);
+                return Ok(());
+            }
+            Err(failure) => return Err(failure),
+        };
+        if let Some(subject) = projected.subject() {
+            match self.identities.entry(subject.clone()) {
                 Entry::Occupied(first) => {
-                    self.issues.push(ProjectionIssue::invalid(
-                        format!("Members[{index}]"),
-                        format!("claims the identity of Members[{}]", first.get()),
+                    self.projected.issues.push(ProjectionIssue::invalid(
+                        at,
+                        format!("claims the identity of {}[{}]", self.segment, first.get()),
                     ));
-                    self.complete = false;
+                    self.whole = false;
                     return Ok(());
                 }
                 Entry::Vacant(slot) => {
@@ -691,37 +794,54 @@ impl FirmwareWalk {
                 }
             }
         }
-        self.items.extend(parts.inventory_items);
-        self.states.extend(parts.state_observations);
-        self.issues.extend(
-            parts
-                .issues
+        let Projected {
+            descriptors,
+            readings,
+            states,
+            items,
+            issues,
+        } = projected;
+        let merged = &mut self.projected;
+        merged.descriptors.extend(descriptors);
+        merged.readings.extend(readings);
+        merged.states.extend(states);
+        merged.items.extend(items);
+        merged.issues.extend(
+            issues
                 .into_iter()
-                .map(|issue| issue.at_index("Members", index)),
+                .map(|issue| issue.at_index(self.segment, index)),
         );
         Ok(())
     }
 }
 
-async fn walk_firmware<B>(
+/// Walks the collection at `collection` page by page and projects every
+/// member the collection lists, reading those it did not carry inline. A
+/// member listed twice is read once and the repeat recorded; a walk the
+/// budget, a broken `nextLink`, an empty later page, or a listing short of
+/// its own count stops is not whole, and says so once at
+/// [`TRUNCATED_WALK_LOCATOR`].
+async fn walk_members<B, K>(
     bmc: &B,
     collection: &ODataId,
     budget: WalkBudget,
     started: Instant,
-) -> Result<FirmwareWalk, AcquisitionFailure>
+) -> Result<Merged, AcquisitionFailure>
 where
     B: Bmc,
     B::Error: ClassifyError,
+    K: Document,
 {
-    let mut walk = FirmwareWalk::new();
-    let mut seen = std::collections::HashSet::from([collection.clone()]);
+    let mut walk = Merged::new("Members", "member");
+    let mut listed: HashMap<ODataId, usize> = HashMap::new();
+    let mut seen = HashSet::from([collection.clone()]);
     let mut next = Some(collection.clone());
     let mut count = None;
     let mut visited = 0;
     let mut stopped: Option<&'static str> = None;
     'pages: while let Some(page_id) = next.take() {
         let page = bmc
-            .get::<Page<SoftwareInventory>>(&page_id)
+            .get::<Page<K::Resource>>(&page_id)
             .await
             .map_err(|error| error.classify())?;
         count = count.or(page.count);
@@ -738,7 +858,23 @@ where
             }
             let index = visited;
             visited += 1;
-            walk.visit(bmc, index, member).await?;
+            match listed.entry(member.id().clone()) {
+                Entry::Occupied(first) => {
+                    walk.projected.issues.push(ProjectionIssue::invalid(
+                        format!("Members[{index}]"),
+                        format!("member listed twice, first at Members[{}]", first.get()),
+                    ));
+                    continue;
+                }
+                Entry::Vacant(slot) => {
+                    slot.insert(index);
+                }
+            }
+            let projected = match member.get(bmc).await {
+                Ok(resource) => K::project_resource(&resource, &member.id().to_string()),
+                Err(error) => Err(error.classify()),
+            };
+            walk.absorb(index, projected)?;
         }
         next = match page.next_link.as_deref() {
             None => None,
@@ -763,12 +899,13 @@ where
         stopped = Some(MEMBERS_SHORT_OF_COUNT);
     }
     if let Some(reason) = stopped {
-        walk.complete = false;
+        walk.whole = false;
         let detail = match count {
             Some(count) => format!("walk read the first {visited} of {count} members: {reason}"),
             None => format!("walk read the first {visited} members: {reason}"),
         };
-        walk.issues
+        walk.projected
+            .issues
             .push(ProjectionIssue::invalid(TRUNCATED_WALK_LOCATOR, detail));
     }
     Ok(walk)
@@ -788,11 +925,11 @@ fn update_service_scope(service_id: &str) -> Result<Subject, AcquisitionFailure>
         })
 }
 
-/// An inventory batch — always when the walk was complete, since an empty
+/// An inventory batch — always when the walk was whole, since an empty
 /// population is a claim worth shipping — and a states batch when there are
-/// observations, both under the update service's scope.
-fn assemble_firmware(walk: FirmwareWalk, scope: Subject) -> Result<AcquisitionParts, Invalid> {
-    let completeness = if walk.complete {
+/// observations, both under the population's scope.
+fn assemble_population(walk: Merged, scope: Subject) -> Result<AcquisitionParts, Invalid> {
+    let completeness = if walk.whole {
         Completeness::Complete
     } else {
         Completeness::Partial
@@ -802,15 +939,16 @@ fn assemble_firmware(walk: FirmwareWalk, scope: Subject) -> Result<AcquisitionPa
         .scope(scope)
         .build()?;
     let mut payloads = Vec::new();
-    if walk.complete || !walk.items.is_empty() {
-        let inventory = Inventory::builder().items(walk.items).build()?;
+    let projected = walk.projected;
+    if walk.whole || !projected.items.is_empty() {
+        let inventory = Inventory::builder().items(projected.items).build()?;
         payloads.push((coverage.clone(), Payload::Inventory(inventory)));
     }
-    if !walk.states.is_empty() {
-        let states = States::builder().observations(walk.states).build()?;
+    if !projected.states.is_empty() {
+        let states = States::builder().observations(projected.states).build()?;
         payloads.push((coverage, Payload::States(states)));
     }
-    Ok(AcquisitionParts::new(payloads, walk.issues))
+    Ok(AcquisitionParts::new(payloads, projected.issues))
 }
 
 /// Walk a log service: GET the service, its entries collection page by page,
@@ -877,6 +1015,8 @@ impl WalkBudget {
     /// kind state, when a deployment asks for one.
     pub const DEFAULT: Self = Self::new(1024, Duration::from_secs(30));
 
+    /// `Duration::MAX` sets no time budget, for an embedder that bounds the
+    /// work itself.
     #[must_use]
     pub const fn new(members: usize, elapsed: Duration) -> Self {
         Self { members, elapsed }
@@ -886,12 +1026,12 @@ impl WalkBudget {
     /// service GET, the member in flight, and assembly, so a walk that spends
     /// its time budget stops, ships, and advances the cursor instead of being
     /// cut off wholesale and repeating identically next poll.
-    fn deadline(self) -> Duration {
+    pub(crate) fn deadline(self) -> Duration {
         self.elapsed.saturating_add(WALK_DEADLINE_HEADROOM)
     }
 
     /// Why the walk stops before its next member, if it does.
-    fn exhausted(self, visited: usize, elapsed: Duration) -> Option<Stop> {
+    pub(crate) fn exhausted(self, visited: usize, elapsed: Duration) -> Option<Stop> {
         if visited >= self.members {
             Some(Stop::Members)
         } else if elapsed >= self.elapsed {
@@ -904,13 +1044,13 @@ impl WalkBudget {
 
 /// Which budget stopped a walk before its next member.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Stop {
+pub(crate) enum Stop {
     Members,
     Time,
 }
 
 impl Stop {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Members => "member budget spent",
             Self::Time => "time budget spent",
@@ -1304,7 +1444,7 @@ where
         Start::Head => entries.clone(),
         Start::Filtered(id) => id,
     };
-    let mut seen = std::collections::HashSet::from([opened.clone()]);
+    let mut seen = HashSet::from([opened.clone()]);
     if order == Order::OldestFirst {
         let budget_skip = (count > budget.members).then(|| count - budget.members);
         // A cursor on the first page needs no jump; one at or past the
@@ -2033,10 +2173,14 @@ impl Position {
 /// GETs included, when its deadline expires. The timer is
 /// executor-independent. As with any async timeout, a transport must yield;
 /// synchronous decoding cannot be preempted here.
-async fn with_deadline<T>(
+pub(crate) async fn with_deadline<T>(
     elapsed: Duration,
     work: impl Future<Output = Result<T, AcquisitionFailure>>,
 ) -> Result<T, AcquisitionFailure> {
+    // A deadline past the clock's range is none; the timer would panic on it.
+    if Instant::now().checked_add(elapsed).is_none() {
+        return work.await;
+    }
     let mut timer = std::pin::pin!(futures_timer::Delay::new(elapsed));
     let mut work = std::pin::pin!(work);
     std::future::poll_fn(|cx| {
@@ -2273,6 +2417,13 @@ mod tests {
             super::with_deadline(Duration::from_secs(1), async { Ok(7) })
                 .await
                 .expect("ready work"),
+            7
+        );
+        let unbounded = WalkBudget::new(1, Duration::MAX).deadline();
+        assert_eq!(
+            super::with_deadline(unbounded, async { Ok(7) })
+                .await
+                .expect("no deadline"),
             7
         );
     }

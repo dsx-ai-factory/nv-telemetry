@@ -396,8 +396,13 @@ retries, and outcome reporting.
 
 Reuse one `RedfishService` per endpoint to share platform discovery across
 reads. The method returns repaired Redfish JSON for the embedder's own use.
-Observation batches and acquisition status are outputs of the managed
-collection path.
+
+An embedder that wants observation batches from its own polling runs a read
+through `nv_telemetry_source::acquire` instead. `SensorReadSet` reads every
+selected sensor URI as one acquisition: one batch per domain, each target's
+faults at `Targets[i]`, and a failure only when the endpoint itself fails.
+Its fan-out and budget bound the requests it makes; admission stays with
+the embedder, as above.
 
 ## Data contract
 

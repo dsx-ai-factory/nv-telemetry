@@ -10,6 +10,7 @@
 //! what happens past the transport: a document that does not match its
 //! type, and nv-redfish's own refusals.
 
+use nv_redfish::core::repair::DecodeError;
 use nv_redfish::core::RepairError;
 use nv_telemetry_source::AcquisitionFailure;
 use nv_telemetry_source::AcquisitionFailureClass;
@@ -147,7 +148,12 @@ impl TransportFault {
 #[allow(clippy::match_same_arms)]
 fn classify_status(status: u16) -> AcquisitionFailure {
     let (class, retryable) = match status {
-        401 | 403 => (AcquisitionFailureClass::Authentication, false),
+        401 => (AcquisitionFailureClass::Authentication, false),
+        // The service took the credentials and refused this resource: a
+        // license or a privilege, scoped to the request like a 404. A 401
+        // indicts the endpoint; a 403 on one resource says nothing about the
+        // others.
+        403 => (AcquisitionFailureClass::Unsupported, false),
         404 | 405 | 406 | 410 | 501 => (AcquisitionFailureClass::Unsupported, false),
         // The device could not parse a plain GET: a device-quirk
         // conversation, scoped to the request class.
@@ -185,7 +191,7 @@ impl ClassifyError for LinkError {
     fn classify(&self) -> AcquisitionFailure {
         match self {
             Self::Transport(fault) => fault.classify(),
-            Self::Decode(_) => schema_mismatch(),
+            Self::Decode(error) => decode_failure(error),
             Self::Refused(_) => AcquisitionFailure::new(AcquisitionFailureClass::Internal)
                 .with_retryable(false)
                 .with_detail("a write was asked of a read-only Redfish transport"),
@@ -199,6 +205,20 @@ pub(crate) fn schema_mismatch() -> AcquisitionFailure {
         .with_detail("Redfish response did not match its schema")
 }
 
+// The path names the property; the error's own message is left out because
+// it can quote the rejected value.
+fn decode_failure(error: &DecodeError) -> AcquisitionFailure {
+    let path = error.path();
+    if path.iter().next().is_none() {
+        return schema_mismatch();
+    }
+    AcquisitionFailure::new(AcquisitionFailureClass::Protocol)
+        .with_retryable(false)
+        .with_detail(format!(
+            "Redfish response did not match its schema at {path}"
+        ))
+}
+
 /// A transport wrapped in nv-redfish's compatibility layer: its own failures
 /// classify as the transport does, and a document that did not decode after
 /// the platform's repairs is a protocol answer.
@@ -206,7 +226,7 @@ impl<E: ClassifyError> ClassifyError for RepairError<E> {
     fn classify(&self) -> AcquisitionFailure {
         match self {
             Self::Transport(error) => error.classify(),
-            Self::Decode(_) => schema_mismatch(),
+            Self::Decode(error) => decode_failure(error),
         }
     }
 }
@@ -251,7 +271,8 @@ mod tests {
         let retry = |status: u16| classify_status(status).retryable();
 
         assert_eq!(class(401), AcquisitionFailureClass::Authentication);
-        assert_eq!(class(403), AcquisitionFailureClass::Authentication);
+        assert_eq!(class(403), AcquisitionFailureClass::Unsupported);
+        assert_eq!(retry(403), Some(false));
         assert_eq!(
             retry(401),
             Some(false),
@@ -298,6 +319,31 @@ mod tests {
         assert_eq!(decode.class(), AcquisitionFailureClass::Protocol);
         assert_eq!(decode.retryable(), Some(false));
         assert!(!decode.class().is_endpoint_scoped());
+        assert_eq!(
+            decode.detail(),
+            Some("Redfish response did not match its schema")
+        );
+    }
+
+    #[test]
+    fn a_decode_failure_names_the_property_but_not_its_value() {
+        use std::collections::BTreeMap;
+
+        use nv_redfish::core::repair::decode;
+        use nv_redfish::core::RepairError;
+
+        use super::ClassifyError;
+        use crate::transport::LinkError;
+
+        let undecodable = decode::<BTreeMap<String, BTreeMap<String, u32>>>(
+            serde_json::json!({"Thresholds": {"UpperCritical": "secret-ish"}}),
+        )
+        .unwrap_err();
+        let failure = RepairError::<LinkError>::Decode(undecodable).classify();
+        assert_eq!(
+            failure.detail(),
+            Some("Redfish response did not match its schema at Thresholds.UpperCritical")
+        );
     }
 
     #[test]
@@ -319,6 +365,7 @@ mod tests {
             TransportFault::StreamIdle,
             TransportFault::Transfer,
             TransportFault::Client,
+            TransportFault::Status(403),
         ] {
             assert!(!fault.classify().class().is_endpoint_scoped(), "{fault:?}");
         }

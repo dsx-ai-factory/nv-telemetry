@@ -27,7 +27,8 @@ use nv_telemetry_source::AcquisitionFailureClass;
 
 /// The class's policy-default retryability, applied when the source left
 /// [`AcquisitionFailure::retryable`] unrefined. A source's explicit value
-/// always wins — a 401 and a 403 classify alike but retry differently.
+/// always wins — a broken transfer and a redirect loop classify alike but
+/// retry differently.
 #[must_use]
 pub fn default_retryable(class: AcquisitionFailureClass) -> bool {
     match class {
