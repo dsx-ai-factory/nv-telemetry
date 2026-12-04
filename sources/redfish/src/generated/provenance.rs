@@ -520,4 +520,46 @@ pub(crate) const PROVENANCE: &[Extraction] = &[
         source: "Sensor.Thresholds.LowerFatal.Reading",
         target: "nv.telemetry.v1.StateObservation.value[\"reading\"]",
     },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "location `/redfish/v1/Chassis/{chassis}/Sensors/{id}` capture `chassis`",
+        target: "subject.scope[0]",
+    },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "Sensor.Id",
+        target: "subject.id",
+    },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "requested location (canonical)",
+        target: "nv.telemetry.v1.InventoryItem.source_key",
+    },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "Sensor.Name",
+        target: "nv.telemetry.v1.InventoryItem.attributes[\"name\"]",
+    },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "Sensor.ReadingType",
+        target: "nv.telemetry.v1.InventoryItem.attributes[\"reading-type\"]",
+    },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "Sensor.PhysicalContext",
+        target: "nv.telemetry.v1.InventoryItem.attributes[\"physical-context\"]",
+    },
+    Extraction {
+        manifest: "sources/redfish/manifests/sensor.textpb",
+        projection: "sensor-inventory",
+        source: "Sensor.PhysicalSubContext",
+        target: "nv.telemetry.v1.InventoryItem.attributes[\"physical-sub-context\"]",
+    },
 ];

@@ -245,8 +245,8 @@ impl AcquisitionFailure {
         }
     }
 
-    /// Refines retryability beyond the class's policy default — a 401 and a
-    /// 403 classify alike but retry differently.
+    /// Refines retryability beyond the class's policy default — a broken
+    /// transfer and a redirect loop classify alike but retry differently.
     #[must_use]
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = Some(retryable);

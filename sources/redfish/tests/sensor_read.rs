@@ -17,6 +17,8 @@ use nv_telemetry_model::Accumulation;
 use nv_telemetry_model::Completeness;
 use nv_telemetry_model::Coverage;
 use nv_telemetry_model::EndpointContext;
+use nv_telemetry_model::Inventory;
+use nv_telemetry_model::InventoryItem;
 use nv_telemetry_model::NumericValue;
 use nv_telemetry_model::ObservationBatch;
 use nv_telemetry_model::ObservationWindow;
@@ -146,6 +148,7 @@ async fn source_reads_preserve_response_fields_and_make_one_sensor_get_each() {
         acquired.batches(),
         [
             readings_batch(nominal_descriptor(), Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(nominal_states()),
         ]
     );
@@ -355,6 +358,39 @@ fn states_batch(observations: Vec<StateObservation>) -> ObservationBatch {
     ))
 }
 
+/// The inventory batch around the sensor's one item, `attributes` as text.
+fn inventory_batch(attributes: &[(&str, &str)]) -> ObservationBatch {
+    let item = InventoryItem::builder()
+        .subject(subject())
+        .source_key(URI)
+        .attributes(
+            attributes
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        (*key).to_owned(),
+                        Value::string(*value).expect("a short value"),
+                    )
+                })
+                .collect(),
+        )
+        .build()
+        .expect("a valid item");
+    batch(Payload::Inventory(
+        Inventory::builder()
+            .items(vec![item])
+            .build()
+            .expect("a valid inventory payload"),
+    ))
+}
+
+/// What the nominal fixture's item carries.
+const NOMINAL_ITEM: &[(&str, &str)] = &[
+    ("name", "CPU 1 Temperature"),
+    ("physical-context", "CPU"),
+    ("reading-type", "Temperature"),
+];
+
 /// The nominal fixture's descriptor: temperature, Celsius, 0..=105.
 fn nominal_descriptor() -> SignalDescriptor {
     SignalDescriptor::builder()
@@ -426,6 +462,7 @@ async fn the_worked_example_produces_its_two_batches() {
 
     let expected = [
         readings_batch(nominal_descriptor(), Some(nominal_sample())),
+        inventory_batch(NOMINAL_ITEM),
         states_batch(nominal_states()),
     ];
     assert_eq!(acquired.batches(), expected);
@@ -448,6 +485,7 @@ async fn query_options_do_not_change_resource_identity() {
         acquired.batches(),
         [
             readings_batch(nominal_descriptor(), Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(nominal_states()),
         ]
     );
@@ -460,7 +498,7 @@ async fn a_threshold_selects_the_sensors_exact_signal_key() {
     let Payload::Readings(readings) = acquired.batches()[0].payload() else {
         panic!("expected readings");
     };
-    let Payload::States(states) = acquired.batches()[1].payload() else {
+    let Payload::States(states) = acquired.batches()[2].payload() else {
         panic!("expected states");
     };
     let threshold = states
@@ -488,6 +526,7 @@ async fn a_null_reading_is_a_quiet_device_not_an_issue() {
     // and the condition is visible in the states domain.
     let expected = [
         readings_batch(nominal_descriptor(), None),
+        inventory_batch(NOMINAL_ITEM),
         states_batch(nominal_states()),
     ];
     assert_eq!(acquired.batches(), expected);
@@ -501,6 +540,7 @@ async fn an_absent_reading_reads_exactly_like_a_null_one() {
         acquired.batches(),
         [
             readings_batch(nominal_descriptor(), None),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(nominal_states()),
         ]
     );
@@ -595,6 +635,7 @@ async fn an_inverted_range_costs_the_range_and_nothing_else() {
         acquired.batches(),
         [
             readings_batch(descriptor, Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(nominal_states()),
         ]
     );
@@ -628,6 +669,7 @@ async fn one_bound_is_a_legal_range() {
         acquired.batches(),
         [
             readings_batch(descriptor, Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(nominal_states()),
         ]
     );
@@ -655,6 +697,7 @@ async fn an_empty_unit_is_not_dimensionless() {
         acquired.batches(),
         [
             readings_batch(descriptor, Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(nominal_states()),
         ]
     );
@@ -694,6 +737,7 @@ async fn an_unknown_reading_type_never_fabricates_a_kind() {
         acquired.batches(),
         [
             readings_batch(descriptor, Some(nominal_sample())),
+            inventory_batch(&[("name", "CPU 1 Temperature"), ("physical-context", "CPU")]),
             states_batch(nominal_states()),
         ]
     );
@@ -718,6 +762,7 @@ async fn an_unknown_state_is_reported_and_health_survives() {
         acquired.batches(),
         [
             readings_batch(nominal_descriptor(), Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(states),
         ]
     );
@@ -743,6 +788,7 @@ async fn a_partial_threshold_carries_what_it_has() {
         acquired.batches(),
         [
             readings_batch(nominal_descriptor(), Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(states),
         ]
     );
@@ -762,6 +808,7 @@ async fn a_disabled_threshold_is_still_observed_configuration() {
         acquired.batches(),
         [
             readings_batch(nominal_descriptor(), Some(nominal_sample())),
+            inventory_batch(NOMINAL_ITEM),
             states_batch(states),
         ]
     );
@@ -777,7 +824,13 @@ async fn a_bare_sensor_is_a_signal_that_exists_and_nothing_more() {
         .build()
         .expect("a valid descriptor");
     // No states batch: nothing observed no facet.
-    assert_eq!(acquired.batches(), [readings_batch(descriptor, None)]);
+    assert_eq!(
+        acquired.batches(),
+        [
+            readings_batch(descriptor, None),
+            inventory_batch(&[("name", "CPU 1 Temperature")]),
+        ]
+    );
     assert_eq!(acquired.issues(), &[]);
 }
 
@@ -814,7 +867,13 @@ async fn an_energy_total_is_cumulative_and_dates_its_start() {
         .expect("a valid reading");
     assert_eq!(
         acquired.batches(),
-        [readings_batch(descriptor, Some(sample))]
+        [
+            readings_batch(descriptor, Some(sample)),
+            inventory_batch(&[
+                ("name", "Energy since reset"),
+                ("reading-type", "EnergykWh")
+            ]),
+        ]
     );
     assert_eq!(acquired.issues(), &[]);
 }
@@ -837,7 +896,13 @@ async fn a_reset_time_on_an_instant_reading_is_not_its_start() {
         .expect("a valid descriptor");
     assert_eq!(
         acquired.batches(),
-        [readings_batch(descriptor, Some(nominal_sample()))]
+        [
+            readings_batch(descriptor, Some(nominal_sample())),
+            inventory_batch(&[
+                ("name", "CPU 1 Temperature"),
+                ("reading-type", "Temperature")
+            ]),
+        ]
     );
     assert_eq!(acquired.issues(), &[]);
 }

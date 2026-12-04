@@ -1,0 +1,15 @@
+{
+  "@odata.id": "/redfish/v1/Chassis/1U/Sensors/CPU2Temp",
+  "@odata.type": "#Sensor.v1_2_0.Sensor",
+  "@odata.etag": "W/\"1A2B3C\"",
+  "Id": "CPU2Temp",
+  "Name": "CPU 2 Temperature",
+  "ReadingType": "Temperature",
+  "Reading": 51.0,
+  "ReadingUnits": "Cel",
+  "ReadingRangeMin": 0,
+  "ReadingRangeMax": 105,
+  "PhysicalContext": "CPU",
+  "Status": { "State": "Enabled", "Health": "OK" },
+  "Thresholds": { "UpperCritical": { "Reading": 95, "Activation": "Increasing" } }
+}

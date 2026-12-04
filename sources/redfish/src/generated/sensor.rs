@@ -21,6 +21,7 @@ pub(crate) struct SensorParts {
     pub(crate) signal_descriptors: Vec<::nv_telemetry_model::SignalDescriptor>,
     pub(crate) readings: Vec<::nv_telemetry_model::Reading>,
     pub(crate) state_observations: Vec<::nv_telemetry_model::StateObservation>,
+    pub(crate) inventory_items: Vec<::nv_telemetry_model::InventoryItem>,
     /// The source fields that projected to nothing, and why.
     pub(crate) issues: Vec<::nv_telemetry_source::ProjectionIssue>,
 }
@@ -823,6 +824,353 @@ pub(crate) fn project_sensor(
     } {
         sensor_threshold_lower_fatal_value_entries.push(("reading".to_owned(), value));
     }
+    let mut sensor_inventory_attributes_entries: Vec<
+        (String, ::nv_telemetry_model::Value),
+    > = Vec::new();
+    if let Some(value) = {
+        let value = sensor.name.clone();
+        if value.len()
+            > ::nv_telemetry_model::limits::VALUE_STRING_VALUE_MAX_LEN as usize
+        {
+            issues
+                .push(
+                    ::nv_telemetry_source::ProjectionIssue::invalid(
+                        "Sensor.Name",
+                        format!(
+                            "`string_value`: {} bytes long, over the schema's bound of {}",
+                            value.len(),
+                            ::nv_telemetry_model::limits::VALUE_STRING_VALUE_MAX_LEN
+                        ),
+                    ),
+                );
+            None
+        } else {
+            Some(::nv_telemetry_model::Value::string(value)?)
+        }
+    } {
+        sensor_inventory_attributes_entries.push(("name".to_owned(), value));
+    }
+    if let Some(value) = match sensor.reading_type {
+        Some(Some(value)) => {
+            match value {
+                ::nv_redfish::schema::sensor::ReadingType::Temperature => {
+                    Some(::nv_telemetry_model::Value::string("Temperature")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Humidity => {
+                    Some(::nv_telemetry_model::Value::string("Humidity")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Power => {
+                    Some(::nv_telemetry_model::Value::string("Power")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::EnergykWh => {
+                    Some(::nv_telemetry_model::Value::string("EnergykWh")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::EnergyJoules => {
+                    Some(::nv_telemetry_model::Value::string("EnergyJoules")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::EnergyWh => {
+                    Some(::nv_telemetry_model::Value::string("EnergyWh")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::ChargeAh => {
+                    Some(::nv_telemetry_model::Value::string("ChargeAh")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Voltage => {
+                    Some(::nv_telemetry_model::Value::string("Voltage")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Current => {
+                    Some(::nv_telemetry_model::Value::string("Current")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Frequency => {
+                    Some(::nv_telemetry_model::Value::string("Frequency")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Pressure => {
+                    Some(::nv_telemetry_model::Value::string("Pressure")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::PressurekPa => {
+                    Some(::nv_telemetry_model::Value::string("PressurekPa")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::PressurePa => {
+                    Some(::nv_telemetry_model::Value::string("PressurePa")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::LiquidLevel => {
+                    Some(::nv_telemetry_model::Value::string("LiquidLevel")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Rotational => {
+                    Some(::nv_telemetry_model::Value::string("Rotational")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::AirFlow => {
+                    Some(::nv_telemetry_model::Value::string("AirFlow")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::AirFlowCmm => {
+                    Some(::nv_telemetry_model::Value::string("AirFlowCMM")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::LiquidFlow => {
+                    Some(::nv_telemetry_model::Value::string("LiquidFlow")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::LiquidFlowLpm => {
+                    Some(::nv_telemetry_model::Value::string("LiquidFlowLPM")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Barometric => {
+                    Some(::nv_telemetry_model::Value::string("Barometric")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Altitude => {
+                    Some(::nv_telemetry_model::Value::string("Altitude")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Percent => {
+                    Some(::nv_telemetry_model::Value::string("Percent")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::AbsoluteHumidity => {
+                    Some(::nv_telemetry_model::Value::string("AbsoluteHumidity")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Heat => {
+                    Some(::nv_telemetry_model::Value::string("Heat")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::LinearPosition => {
+                    Some(::nv_telemetry_model::Value::string("LinearPosition")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::LinearVelocity => {
+                    Some(::nv_telemetry_model::Value::string("LinearVelocity")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::LinearAcceleration => {
+                    Some(::nv_telemetry_model::Value::string("LinearAcceleration")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::RotationalPosition => {
+                    Some(::nv_telemetry_model::Value::string("RotationalPosition")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::RotationalVelocity => {
+                    Some(::nv_telemetry_model::Value::string("RotationalVelocity")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::RotationalAcceleration => {
+                    Some(::nv_telemetry_model::Value::string("RotationalAcceleration")?)
+                }
+                ::nv_redfish::schema::sensor::ReadingType::Valve => {
+                    Some(::nv_telemetry_model::Value::string("Valve")?)
+                }
+                _ => {
+                    issues
+                        .push(
+                            ::nv_telemetry_source::ProjectionIssue::invalid(
+                                "Sensor.ReadingType",
+                                "outside the known value set",
+                            ),
+                        );
+                    None
+                }
+            }
+        }
+        _ => None,
+    } {
+        sensor_inventory_attributes_entries.push(("reading-type".to_owned(), value));
+    }
+    if let Some(value) = match sensor.physical_context {
+        Some(Some(value)) => {
+            match value {
+                ::nv_redfish::schema::physical_context::PhysicalContext::Room => {
+                    Some(::nv_telemetry_model::Value::string("Room")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Intake => {
+                    Some(::nv_telemetry_model::Value::string("Intake")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Exhaust => {
+                    Some(::nv_telemetry_model::Value::string("Exhaust")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::LiquidInlet => {
+                    Some(::nv_telemetry_model::Value::string("LiquidInlet")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::LiquidOutlet => {
+                    Some(::nv_telemetry_model::Value::string("LiquidOutlet")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Front => {
+                    Some(::nv_telemetry_model::Value::string("Front")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Back => {
+                    Some(::nv_telemetry_model::Value::string("Back")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Upper => {
+                    Some(::nv_telemetry_model::Value::string("Upper")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Lower => {
+                    Some(::nv_telemetry_model::Value::string("Lower")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Cpu => {
+                    Some(::nv_telemetry_model::Value::string("CPU")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::CpuSubsystem => {
+                    Some(::nv_telemetry_model::Value::string("CPUSubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Gpu => {
+                    Some(::nv_telemetry_model::Value::string("GPU")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::GpuSubsystem => {
+                    Some(::nv_telemetry_model::Value::string("GPUSubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Fpga => {
+                    Some(::nv_telemetry_model::Value::string("FPGA")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Accelerator => {
+                    Some(::nv_telemetry_model::Value::string("Accelerator")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Asic => {
+                    Some(::nv_telemetry_model::Value::string("ASIC")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Backplane => {
+                    Some(::nv_telemetry_model::Value::string("Backplane")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::SystemBoard => {
+                    Some(::nv_telemetry_model::Value::string("SystemBoard")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::PowerSupply => {
+                    Some(::nv_telemetry_model::Value::string("PowerSupply")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::PowerSubsystem => {
+                    Some(::nv_telemetry_model::Value::string("PowerSubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::VoltageRegulator => {
+                    Some(::nv_telemetry_model::Value::string("VoltageRegulator")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Rectifier => {
+                    Some(::nv_telemetry_model::Value::string("Rectifier")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::StorageDevice => {
+                    Some(::nv_telemetry_model::Value::string("StorageDevice")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::StorageSubsystem => {
+                    Some(::nv_telemetry_model::Value::string("StorageSubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::NetworkingDevice => {
+                    Some(::nv_telemetry_model::Value::string("NetworkingDevice")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::ExpansionSubsystem => {
+                    Some(::nv_telemetry_model::Value::string("ExpansionSubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::ComputeBay => {
+                    Some(::nv_telemetry_model::Value::string("ComputeBay")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::StorageBay => {
+                    Some(::nv_telemetry_model::Value::string("StorageBay")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::NetworkBay => {
+                    Some(::nv_telemetry_model::Value::string("NetworkBay")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::ExpansionBay => {
+                    Some(::nv_telemetry_model::Value::string("ExpansionBay")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::PowerSupplyBay => {
+                    Some(::nv_telemetry_model::Value::string("PowerSupplyBay")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Memory => {
+                    Some(::nv_telemetry_model::Value::string("Memory")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::MemorySubsystem => {
+                    Some(::nv_telemetry_model::Value::string("MemorySubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Chassis => {
+                    Some(::nv_telemetry_model::Value::string("Chassis")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Fan => {
+                    Some(::nv_telemetry_model::Value::string("Fan")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::CoolingSubsystem => {
+                    Some(::nv_telemetry_model::Value::string("CoolingSubsystem")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Motor => {
+                    Some(::nv_telemetry_model::Value::string("Motor")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Transformer => {
+                    Some(::nv_telemetry_model::Value::string("Transformer")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::AcUtilityInput => {
+                    Some(::nv_telemetry_model::Value::string("ACUtilityInput")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::AcStaticBypassInput => {
+                    Some(::nv_telemetry_model::Value::string("ACStaticBypassInput")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::AcMaintenanceBypassInput => {
+                    Some(
+                        ::nv_telemetry_model::Value::string("ACMaintenanceBypassInput")?,
+                    )
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::DcBus => {
+                    Some(::nv_telemetry_model::Value::string("DCBus")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::AcOutput => {
+                    Some(::nv_telemetry_model::Value::string("ACOutput")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::AcInput => {
+                    Some(::nv_telemetry_model::Value::string("ACInput")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::PowerOutlet => {
+                    Some(::nv_telemetry_model::Value::string("PowerOutlet")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::TrustedModule => {
+                    Some(::nv_telemetry_model::Value::string("TrustedModule")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Board => {
+                    Some(::nv_telemetry_model::Value::string("Board")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Transceiver => {
+                    Some(::nv_telemetry_model::Value::string("Transceiver")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Battery => {
+                    Some(::nv_telemetry_model::Value::string("Battery")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Pump => {
+                    Some(::nv_telemetry_model::Value::string("Pump")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Filter => {
+                    Some(::nv_telemetry_model::Value::string("Filter")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Reservoir => {
+                    Some(::nv_telemetry_model::Value::string("Reservoir")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Switch => {
+                    Some(::nv_telemetry_model::Value::string("Switch")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalContext::Manager => {
+                    Some(::nv_telemetry_model::Value::string("Manager")?)
+                }
+                _ => {
+                    issues
+                        .push(
+                            ::nv_telemetry_source::ProjectionIssue::invalid(
+                                "Sensor.PhysicalContext",
+                                "outside the known value set",
+                            ),
+                        );
+                    None
+                }
+            }
+        }
+        _ => None,
+    } {
+        sensor_inventory_attributes_entries.push(("physical-context".to_owned(), value));
+    }
+    if let Some(value) = match sensor.physical_sub_context {
+        Some(Some(value)) => {
+            match value {
+                ::nv_redfish::schema::physical_context::PhysicalSubContext::Input => {
+                    Some(::nv_telemetry_model::Value::string("Input")?)
+                }
+                ::nv_redfish::schema::physical_context::PhysicalSubContext::Output => {
+                    Some(::nv_telemetry_model::Value::string("Output")?)
+                }
+                _ => {
+                    issues
+                        .push(
+                            ::nv_telemetry_source::ProjectionIssue::invalid(
+                                "Sensor.PhysicalSubContext",
+                                "outside the known value set",
+                            ),
+                        );
+                    None
+                }
+            }
+        }
+        _ => None,
+    } {
+        sensor_inventory_attributes_entries
+            .push(("physical-sub-context".to_owned(), value));
+    }
     let subject_id = {
         let value = sensor.id.clone();
         if value.is_empty() {
@@ -925,6 +1273,7 @@ pub(crate) fn project_sensor(
             signal_descriptors: Vec::new(),
             readings: Vec::new(),
             state_observations: Vec::new(),
+            inventory_items: Vec::new(),
             issues,
         });
     };
@@ -934,6 +1283,7 @@ pub(crate) fn project_sensor(
     let mut signal_descriptors = Vec::new();
     let mut readings = Vec::new();
     let mut state_observations = Vec::new();
+    let mut inventory_items = Vec::new();
     let mut builder = ::nv_telemetry_model::SignalDescriptor::builder();
     builder = builder.key(key.clone());
     if let Some(value) = sensor_descriptor_kind {
@@ -1050,10 +1400,19 @@ pub(crate) fn project_sensor(
             );
         state_observations.push(builder.build()?);
     }
+    if !sensor_inventory_attributes_entries.is_empty() {
+        let mut builder = ::nv_telemetry_model::InventoryItem::builder();
+        builder = builder.subject(subject.clone());
+        builder = builder.source_key(crate::uri::canonical(location));
+        builder = builder
+            .attributes(sensor_inventory_attributes_entries.into_iter().collect());
+        inventory_items.push(builder.build()?);
+    }
     Ok(SensorParts {
         signal_descriptors,
         readings,
         state_observations,
+        inventory_items,
         issues,
     })
 }

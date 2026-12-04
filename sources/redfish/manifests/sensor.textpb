@@ -217,3 +217,35 @@ projections {
     }
   }
 }
+projections {
+  name: "sensor-inventory"
+  source_type: "Sensor"
+  target_type: "nv.telemetry.v1.InventoryItem"
+  # What the sensor is, as the device names it: the descriptor's `kind`
+  # collapses unit-suffixed reading types, and the contract has no slot for
+  # where a sensor sits (PLAN decision (i)). `Name` is required of every
+  # resource, so every sensor document emits one item.
+  map_assemblies {
+    target_field: "attributes"
+    anchor: true
+    entries {
+      key: "name"
+      source_path: "Name"
+    }
+    entries {
+      key: "reading-type"
+      source_path: "ReadingType"
+      null_policy: NULL_POLICY_ABSENT
+    }
+    entries {
+      key: "physical-context"
+      source_path: "PhysicalContext"
+      null_policy: NULL_POLICY_ABSENT
+    }
+    entries {
+      key: "physical-sub-context"
+      source_path: "PhysicalSubContext"
+      null_policy: NULL_POLICY_ABSENT
+    }
+  }
+}
