@@ -2177,11 +2177,10 @@ pub(crate) async fn with_deadline<T>(
     elapsed: Duration,
     work: impl Future<Output = Result<T, AcquisitionFailure>>,
 ) -> Result<T, AcquisitionFailure> {
-    // A deadline past the clock's range is none; the timer would panic on it.
-    if Instant::now().checked_add(elapsed).is_none() {
+    let Some(timer) = deadline_timer(elapsed) else {
         return work.await;
-    }
-    let mut timer = std::pin::pin!(futures_timer::Delay::new(elapsed));
+    };
+    let mut timer = std::pin::pin!(timer);
     let mut work = std::pin::pin!(work);
     std::future::poll_fn(|cx| {
         if timer.as_mut().poll(cx).is_ready() {
@@ -2194,6 +2193,14 @@ pub(crate) async fn with_deadline<T>(
         work.as_mut().poll(cx)
     })
     .await
+}
+
+/// A timer for `elapsed` from now; none for a deadline past the clock's
+/// range, on which the timer would panic.
+pub(crate) fn deadline_timer(elapsed: Duration) -> Option<futures_timer::Delay> {
+    Instant::now()
+        .checked_add(elapsed)
+        .map(|_| futures_timer::Delay::new(elapsed))
 }
 
 /// Log-service identity retains the owner's collection and local id. Unknown

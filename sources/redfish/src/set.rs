@@ -16,10 +16,13 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 use std::time::Instant;
 
 use futures_util::future;
 use futures_util::stream;
+use futures_util::Stream as _;
 use futures_util::StreamExt as _;
 use nv_redfish::core::ODataId;
 use nv_telemetry_model::EndpointContext;
@@ -32,14 +35,17 @@ use nv_telemetry_source::ProjectionIssue;
 use nv_telemetry_source::ProviderDeclaration;
 
 use crate::provider::assemble;
+use crate::provider::deadline_timer;
 use crate::provider::internal_bug;
 use crate::provider::read_document;
 use crate::provider::with_deadline;
 use crate::provider::ChassisKind;
 use crate::provider::Document;
 use crate::provider::Merged;
+use crate::provider::Projected;
 use crate::provider::ReadKind;
 use crate::provider::SensorKind;
+use crate::provider::Stop;
 use crate::provider::WalkBudget;
 use crate::provider::TRUNCATED_WALK_LOCATOR;
 use crate::transport::RedfishService;
@@ -120,7 +126,8 @@ pub type ChassisReadSet<T> = ReadSet<T, ChassisKind>;
 /// claims an earlier target's identity is recorded and dropped. The set runs
 /// under a [`WalkBudget`]: no target starts once the budget is spent, what
 /// was read ships, and the cut is reported once at
-/// [`TRUNCATED_WALK_LOCATOR`].
+/// [`TRUNCATED_WALK_LOCATOR`]. A target still reading when the acquisition's
+/// deadline passes is a timeout like any other.
 /// Coverage is partial, as for a single read: the set is what the embedder
 /// asked for, not a population the device enumerated.
 pub struct ReadSet<T, K: SetKind> {
@@ -256,14 +263,27 @@ where
 async fn perform<T: RedfishTransport, K: SetKind + Document>(
     set: &ReadSet<T, K>,
 ) -> Result<AcquisitionParts, AcquisitionFailure> {
+    perform_within(set, set.budget.deadline()).await
+}
+
+async fn perform_within<T: RedfishTransport, K: SetKind + Document>(
+    set: &ReadSet<T, K>,
+    deadline: Duration,
+) -> Result<AcquisitionParts, AcquisitionFailure> {
     let started = Instant::now();
     let budget = set.budget;
-    let acquisition = async {
-        let bmc = set.service.compat().await?;
-        let indicted = AtomicBool::new(false);
-        let mut cut = None;
-        let mut begun = 0usize;
-        let read = stream::iter(0..set.targets.len())
+    let bmc = with_deadline(deadline, set.service.compat()).await?;
+    let targets = set.targets.len();
+    // Results land by position as they finish, so a stalled target holds up
+    // neither the others nor, at the deadline, what they read.
+    let mut read: Vec<Option<Result<Projected, AcquisitionFailure>>> =
+        std::iter::repeat_with(|| None).take(targets).collect();
+    let indicted = AtomicBool::new(false);
+    let mut cut = None;
+    let mut begun = 0usize;
+    let mut expired = false;
+    {
+        let reads = stream::iter(0..targets)
             .take_while(|_| {
                 // An endpoint already indicted fails the set; reading on
                 // would only wait out the same fault per target.
@@ -291,39 +311,183 @@ async fn perform<T: RedfishTransport, K: SetKind + Document>(
                     (index, projected)
                 }
             })
-            .buffered(set.fan_out.get())
-            .collect::<Vec<_>>()
-            .await;
-        let mut merged = Merged::new("Targets", "target");
-        let mut answered = false;
-        let mut timed_out = None;
-        for (index, projected) in read {
-            match projected {
-                Err(failure) if failure.class() == AcquisitionFailureClass::Timeout => {
-                    merged.record(index, &failure);
-                    timed_out.get_or_insert(failure);
+            .buffer_unordered(set.fan_out.get());
+        let mut reads = std::pin::pin!(reads);
+        let mut timer = deadline_timer(deadline.saturating_sub(started.elapsed())).map(Box::pin);
+        loop {
+            let next = future::poll_fn(|cx| {
+                if timer
+                    .as_mut()
+                    .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
+                {
+                    return Poll::Ready(None);
                 }
-                projected => {
-                    answered = true;
-                    merged.absorb(index, projected)?;
+                reads.as_mut().poll_next(cx).map(Some)
+            })
+            .await;
+            match next {
+                Some(Some((index, projected))) => read[index] = Some(projected),
+                Some(None) => break,
+                None => {
+                    expired = true;
+                    break;
                 }
             }
         }
-        if let Some(failure) = timed_out.filter(|_| !answered) {
-            return Err(failure);
+    }
+    let mut merged = Merged::new("Targets", "target");
+    let mut answered = false;
+    let mut timed_out = None;
+    for (index, projected) in read.into_iter().take(begun).enumerate() {
+        match projected.unwrap_or_else(|| Err(unfinished())) {
+            Err(failure) if failure.class() == AcquisitionFailureClass::Timeout => {
+                merged.record(index, &failure);
+                timed_out.get_or_insert(failure);
+            }
+            projected => {
+                answered = true;
+                merged.absorb(index, projected)?;
+            }
         }
-        if let Some(stop) = cut {
-            merged.projected.issues.push(ProjectionIssue::invalid(
-                TRUNCATED_WALK_LOCATOR,
-                format!(
-                    "set read the first {} of {} targets: {}",
-                    begun,
-                    set.targets.len(),
-                    stop.as_str()
-                ),
-            ));
+    }
+    if let Some(failure) = timed_out.filter(|_| !answered) {
+        return Err(failure);
+    }
+    // At the deadline, targets waiting for a slot never started.
+    if let Some(stop) = cut.or((expired && begun < targets).then_some(Stop::Time)) {
+        merged.projected.issues.push(ProjectionIssue::invalid(
+            TRUNCATED_WALK_LOCATOR,
+            format!(
+                "set read the first {begun} of {targets} targets: {}",
+                stop.as_str()
+            ),
+        ));
+    }
+    assemble(merged.projected).map_err(|error| internal_bug(&error))
+}
+
+fn unfinished() -> AcquisitionFailure {
+    AcquisitionFailure::new(AcquisitionFailureClass::Timeout)
+        .with_retryable(true)
+        .with_detail("read did not finish by the set's deadline")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use nv_telemetry_model::EndpointContext;
+    use nv_telemetry_model::Payload;
+    use nv_telemetry_source::AcquisitionFailureClass;
+    use nv_telemetry_source::ProjectionIssue;
+    use serde_json::Value;
+
+    use super::perform_within;
+    use super::SensorReadSet;
+    use crate::transport::EventFrames;
+    use crate::transport::RedfishService;
+    use crate::transport::RedfishTransport;
+    use crate::TransportFault;
+    use crate::TRUNCATED_WALK_LOCATOR;
+
+    const CPU1: &str = "/redfish/v1/Chassis/1U/Sensors/CPU1Temp";
+    const CPU2: &str = "/redfish/v1/Chassis/1U/Sensors/CPU2Temp";
+
+    /// Serves documents from memory, and never answers for `stalled`.
+    struct Stalling {
+        documents: HashMap<&'static str, Value>,
+        stalled: &'static str,
+    }
+
+    impl RedfishTransport for Stalling {
+        async fn get(&self, uri: &str) -> Result<Value, TransportFault> {
+            if uri == self.stalled {
+                return std::future::pending().await;
+            }
+            self.documents
+                .get(uri)
+                .cloned()
+                .ok_or(TransportFault::Status(404))
         }
-        assemble(merged.projected).map_err(|error| internal_bug(&error))
-    };
-    with_deadline(budget.deadline(), acquisition).await
+
+        async fn events(&self, _: &str, _: Option<&str>) -> Result<EventFrames, TransportFault> {
+            Err(TransportFault::Status(404))
+        }
+    }
+
+    fn set(targets: &[&str], stalled: &'static str, fan_out: usize) -> SensorReadSet<Stalling> {
+        let document = |fixture: &str| serde_json::from_str(fixture).expect("a fixture");
+        let documents = HashMap::from([
+            (
+                "/redfish/v1",
+                document(include_str!("../tests/fixtures/logs/service-root.json")),
+            ),
+            (
+                CPU1,
+                document(include_str!("../tests/fixtures/sensor/nominal.json")),
+            ),
+            (
+                CPU2,
+                document(include_str!("../tests/fixtures/sensor/nominal-cpu2.json")),
+            ),
+        ]);
+        let endpoint = EndpointContext::builder()
+            .endpoint_id("bmc-lab-07")
+            .build()
+            .expect("a valid endpoint");
+        SensorReadSet::new(
+            endpoint,
+            targets.iter().copied(),
+            Arc::new(RedfishService::new(Stalling { documents, stalled })),
+        )
+        .with_fan_out(NonZeroUsize::new(fan_out).expect("not zero"))
+    }
+
+    fn sampled(parts: &super::AcquisitionParts) -> usize {
+        parts
+            .payloads()
+            .iter()
+            .find_map(|(_, payload)| match payload {
+                Payload::Readings(readings) => Some(readings.samples().len()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_target_still_reading_at_the_deadline_is_a_timeout_and_the_rest_ship() {
+        for (stalled, unread) in [(CPU1, "Targets[0]"), (CPU2, "Targets[1]")] {
+            let parts = perform_within(&set(&[CPU1, CPU2], stalled, 2), Duration::from_millis(200))
+                .await
+                .expect("an answered target survives another's timeout");
+            assert_eq!(sampled(&parts), 1, "{stalled}");
+            let paths: Vec<_> = parts.issues().iter().map(ProjectionIssue::path).collect();
+            assert_eq!(paths, [unread], "{stalled}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_waiting_for_a_slot_at_the_deadline_is_reported_as_cut() {
+        let cpu3 = "/redfish/v1/Chassis/1U/Sensors/CPU3Temp";
+        let parts = perform_within(
+            &set(&[CPU1, CPU2, cpu3], CPU2, 1),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect("the first target answered");
+        assert_eq!(sampled(&parts), 1);
+        let paths: Vec<_> = parts.issues().iter().map(ProjectionIssue::path).collect();
+        assert_eq!(paths, ["Targets[1]", TRUNCATED_WALK_LOCATOR]);
+    }
+
+    #[tokio::test]
+    async fn a_set_with_nothing_answered_by_the_deadline_times_out() {
+        let failure = perform_within(&set(&[CPU1, CPU2], CPU1, 1), Duration::from_millis(200))
+            .await
+            .expect_err("nothing answered");
+        assert_eq!(failure.class(), AcquisitionFailureClass::Timeout);
+    }
 }
