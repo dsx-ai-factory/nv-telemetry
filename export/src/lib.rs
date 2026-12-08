@@ -39,15 +39,11 @@ impl<'a> Signal<'a> {
     /// The samples under the descriptor's key, possibly none.
     ///
     /// They keep the payload's canonical order, which sorts samples of one
-    /// key by value before time, so it is not chronological. An exporter
-    /// that needs time order sorts by `observed_at` itself.
+    /// key by value before time, so it is not chronological. `observed_at`
+    /// is optional: an exporter that needs time order sorts by it, and
+    /// samples without it have no recoverable time order.
     pub fn samples(&self) -> &'a [Reading] {
         self.samples
-    }
-
-    /// The descriptor's unit, classified.
-    pub fn unit(&self) -> Unit<'a> {
-        Unit::of(self.descriptor)
     }
 }
 

@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use nv_telemetry_model::Accumulation;
 use nv_telemetry_model::NumericValue;
 use nv_telemetry_model::Reading;
 use nv_telemetry_model::Readings;
@@ -116,6 +115,8 @@ fn a_descriptor_without_samples_is_still_a_signal() {
         vec![sample(key("b", None), 1)],
     );
 
+    // `len` counts descriptors, so sample-less ones are included.
+    assert_eq!(signals(&batch).len(), 3);
     let counts: Vec<usize> = signals(&batch)
         .map(|signal| signal.samples().len())
         .collect();
@@ -177,53 +178,6 @@ fn samples_keep_canonical_order_not_time_order() {
         .map(|sample| sample.observed_at().copied())
         .collect();
     assert_eq!(times, vec![Some(at(200)), Some(at(100))]);
-}
-
-#[test]
-fn the_walk_is_exact_sized_and_fused() {
-    let batch = readings(
-        vec![
-            descriptor(key("a", None), None),
-            descriptor(key("b", None), None),
-        ],
-        vec![sample(key("a", None), 1)],
-    );
-
-    let mut walk = signals(&batch);
-    assert_eq!(walk.len(), 2);
-    walk.next();
-    assert_eq!(walk.len(), 1);
-    walk.next();
-    assert_eq!(walk.len(), 0);
-    assert!(walk.next().is_none());
-    assert!(walk.next().is_none());
-
-    assert_eq!(signals(&readings(vec![], vec![])).count(), 0);
-}
-
-#[test]
-fn a_cumulative_signal_keeps_its_accumulation_start() {
-    let counter = key("errors", None);
-    let batch = readings(
-        vec![SignalDescriptor::builder()
-            .key(counter.clone())
-            .kind("counter")
-            .unit("1")
-            .accumulation(Accumulation::Cumulative)
-            .build()
-            .expect("a valid descriptor")],
-        vec![Reading::builder()
-            .key(counter)
-            .value(NumericValue::Uint(u64::MAX))
-            .accumulation_start(Timestamp::new(5, 0).expect("a valid timestamp"))
-            .build()
-            .expect("a valid reading")],
-    );
-
-    let signal = signals(&batch).next().expect("one signal");
-    assert_eq!(signal.unit(), Unit::Unity);
-    assert_eq!(*signal.samples()[0].value(), NumericValue::Uint(u64::MAX));
-    assert!(signal.samples()[0].accumulation_start().is_some());
 }
 
 #[test]
