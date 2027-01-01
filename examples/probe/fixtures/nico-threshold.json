@@ -1,0 +1,24 @@
+{
+  "@odata.id": "/redfish/v1/Chassis/powershelf/Sensors/Temp_1",
+  "@odata.type": "#Sensor.v1_6_0.Sensor",
+  "Id": "Sensor0",
+  "Name": "Sensor 0",
+  "Reading": 42.5,
+  "ReadingType": "Temperature",
+  "ReadingUnits": "Cel",
+  "Status": {
+    "Health": "Warning",
+    "State": "Enabled"
+  },
+  "PhysicalContext": "CPU",
+  "ReadingRangeMax": 2.0,
+  "ReadingRangeMin": 1.0,
+  "Thresholds": {
+    "UpperFatal": { "Reading": 1.9 },
+    "LowerFatal": { "Reading": 1.1 },
+    "UpperCritical": { "Reading": 1.8 },
+    "LowerCritical": { "Reading": 1.2 },
+    "UpperCaution": { "Reading": 1.7 },
+    "LowerCaution": { "Reading": 1.3 }
+  }
+}

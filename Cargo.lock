@@ -1211,6 +1211,7 @@ dependencies = [
  "futures-util",
  "nv-redfish",
  "nv-redfish-bmc-mock",
+ "nv-telemetry-export",
  "nv-telemetry-model",
  "nv-telemetry-orchestration",
  "nv-telemetry-redfish",
