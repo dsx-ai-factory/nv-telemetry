@@ -376,10 +376,15 @@ fn unfinished() -> AcquisitionFailure {
 mod tests {
     use std::collections::HashMap;
     use std::num::NonZeroUsize;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::sync::Mutex;
     use std::time::Duration;
+    use std::time::Instant;
 
     use nv_telemetry_model::EndpointContext;
+    use nv_telemetry_model::NumericValue;
     use nv_telemetry_model::Payload;
     use nv_telemetry_source::AcquisitionFailureClass;
     use nv_telemetry_source::ProjectionIssue;
@@ -396,17 +401,49 @@ mod tests {
     const CPU1: &str = "/redfish/v1/Chassis/1U/Sensors/CPU1Temp";
     const CPU2: &str = "/redfish/v1/Chassis/1U/Sensors/CPU2Temp";
 
+    #[derive(Default)]
+    struct Observed {
+        requests: Mutex<Vec<String>>,
+        active: AtomicUsize,
+        cancelled: AtomicUsize,
+    }
+
+    // The guard records cancellation when the set drops a stalled response.
+    struct PendingRead(Arc<Observed>);
+
+    impl Drop for PendingRead {
+        fn drop(&mut self) {
+            self.0.active.fetch_sub(1, Ordering::SeqCst);
+            self.0.cancelled.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     /// Serves documents from memory, and never answers for `stalled`.
     struct Stalling {
         documents: HashMap<&'static str, Value>,
         stalled: &'static str,
+        fault: Option<TransportFault>,
+        observed: Arc<Observed>,
     }
 
     impl RedfishTransport for Stalling {
         async fn get(&self, uri: &str) -> Result<Value, TransportFault> {
+            self.observed
+                .requests
+                .lock()
+                .expect("not poisoned")
+                .push(uri.to_owned());
+
             if uri == self.stalled {
+                self.observed.active.fetch_add(1, Ordering::SeqCst);
+                let _pending = PendingRead(Arc::clone(&self.observed));
                 return std::future::pending().await;
             }
+
+            if let Some(fault) = self.fault.filter(|_| uri == CPU1) {
+                return Err(fault);
+            }
+
             self.documents
                 .get(uri)
                 .cloned()
@@ -418,7 +455,13 @@ mod tests {
         }
     }
 
-    fn set(targets: &[&str], stalled: &'static str, fan_out: usize) -> SensorReadSet<Stalling> {
+    fn set(
+        targets: &[&str],
+        stalled: &'static str,
+        fan_out: usize,
+        observed: &Arc<Observed>,
+        fault: Option<TransportFault>,
+    ) -> SensorReadSet<Stalling> {
         let document = |fixture: &str| serde_json::from_str(fixture).expect("a fixture");
         let documents = HashMap::from([
             (
@@ -441,17 +484,28 @@ mod tests {
         SensorReadSet::new(
             endpoint,
             targets.iter().copied(),
-            Arc::new(RedfishService::new(Stalling { documents, stalled })),
+            Arc::new(RedfishService::new(Stalling {
+                documents,
+                stalled,
+                fault,
+                observed: Arc::clone(observed),
+            })),
         )
         .with_fan_out(NonZeroUsize::new(fan_out).expect("not zero"))
     }
 
-    fn sampled(parts: &super::AcquisitionParts) -> usize {
+    fn sampled(parts: &super::AcquisitionParts) -> Vec<(&str, &NumericValue)> {
         parts
             .payloads()
             .iter()
             .find_map(|(_, payload)| match payload {
-                Payload::Readings(readings) => Some(readings.samples().len()),
+                Payload::Readings(readings) => Some(
+                    readings
+                        .samples()
+                        .iter()
+                        .map(|sample| (sample.key().subject().id(), sample.value()))
+                        .collect(),
+                ),
                 _ => None,
             })
             .unwrap_or_default()
@@ -459,35 +513,145 @@ mod tests {
 
     #[tokio::test]
     async fn a_target_still_reading_at_the_deadline_is_a_timeout_and_the_rest_ship() {
-        for (stalled, unread) in [(CPU1, "Targets[0]"), (CPU2, "Targets[1]")] {
-            let parts = perform_within(&set(&[CPU1, CPU2], stalled, 2), Duration::from_millis(200))
-                .await
-                .expect("an answered target survives another's timeout");
-            assert_eq!(sampled(&parts), 1, "{stalled}");
+        for (stalled, unread, survivor, value) in [
+            (CPU1, "Targets[0]", "CPU2Temp", 51.0),
+            (CPU2, "Targets[1]", "CPU1Temp", 47.5),
+        ] {
+            let observed = Arc::new(Observed::default());
+            let started = Instant::now();
+
+            let parts = perform_within(
+                &set(&[CPU1, CPU2], stalled, 2, &observed, None),
+                Duration::from_millis(200),
+            )
+            .await
+            .expect("an answered target survives another's timeout");
+
+            assert_eq!(
+                sampled(&parts),
+                [(survivor, &NumericValue::double(value).expect("finite"))],
+                "{stalled}"
+            );
+
+            assert!(started.elapsed() >= Duration::from_millis(200));
+
+            assert_eq!(
+                *observed.requests.lock().expect("not poisoned"),
+                ["/redfish/v1", CPU1, CPU2]
+            );
+
+            assert_eq!(observed.active.load(Ordering::SeqCst), 0);
+            assert_eq!(observed.cancelled.load(Ordering::SeqCst), 1);
+
             let paths: Vec<_> = parts.issues().iter().map(ProjectionIssue::path).collect();
+
             assert_eq!(paths, [unread], "{stalled}");
         }
     }
 
     #[tokio::test]
     async fn a_target_waiting_for_a_slot_at_the_deadline_is_reported_as_cut() {
+        let observed = Arc::new(Observed::default());
         let cpu3 = "/redfish/v1/Chassis/1U/Sensors/CPU3Temp";
+
         let parts = perform_within(
-            &set(&[CPU1, CPU2, cpu3], CPU2, 1),
+            &set(&[CPU1, CPU2, cpu3], CPU2, 1, &observed, None),
             Duration::from_millis(200),
         )
         .await
         .expect("the first target answered");
-        assert_eq!(sampled(&parts), 1);
+
+        assert_eq!(
+            sampled(&parts),
+            [("CPU1Temp", &NumericValue::double(47.5).expect("finite"))]
+        );
+
         let paths: Vec<_> = parts.issues().iter().map(ProjectionIssue::path).collect();
+
         assert_eq!(paths, ["Targets[1]", TRUNCATED_WALK_LOCATOR]);
+
+        assert_eq!(
+            *observed.requests.lock().expect("not poisoned"),
+            ["/redfish/v1", CPU1, CPU2]
+        );
+
+        assert_eq!(observed.active.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.cancelled.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn a_set_with_nothing_answered_by_the_deadline_times_out() {
-        let failure = perform_within(&set(&[CPU1, CPU2], CPU1, 1), Duration::from_millis(200))
-            .await
-            .expect_err("nothing answered");
+        let observed = Arc::new(Observed::default());
+
+        let failure = perform_within(
+            &set(&[CPU1, CPU2], CPU1, 1, &observed, None),
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("nothing answered");
+
         assert_eq!(failure.class(), AcquisitionFailureClass::Timeout);
+        assert_eq!(failure.retryable(), Some(true));
+
+        assert_eq!(
+            *observed.requests.lock().expect("not poisoned"),
+            ["/redfish/v1", CPU1]
+        );
+
+        assert_eq!(observed.active.load(Ordering::SeqCst), 0);
+        assert_eq!(observed.cancelled.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn body_and_transfer_faults_keep_siblings_but_connection_loss_stops_dispatch() {
+        // The transport owns JSON decoding and reports a broken body at this boundary.
+        for (fault, detail) in [
+            (
+                TransportFault::Body,
+                "target not read (Protocol): Redfish response was not JSON",
+            ),
+            (
+                TransportFault::Transfer,
+                "target not read (Protocol): Redfish HTTP transfer failed",
+            ),
+            (TransportFault::Connect, ""),
+        ] {
+            let observed = Arc::new(Observed::default());
+            let read = set(&[CPU1, CPU2], "", 1, &observed, Some(fault));
+
+            let result = perform_within(&read, Duration::from_secs(1)).await;
+
+            if fault == TransportFault::Connect {
+                let failure = result.expect_err("connection loss indicts the endpoint");
+
+                assert_eq!(failure.class(), AcquisitionFailureClass::Connectivity);
+                assert_eq!(failure.retryable(), Some(true));
+
+                assert_eq!(
+                    *observed.requests.lock().expect("not poisoned"),
+                    ["/redfish/v1", CPU1]
+                );
+
+                continue;
+            }
+
+            let parts = result.expect("the sibling survives a response fault");
+
+            assert_eq!(
+                sampled(&parts),
+                [("CPU2Temp", &NumericValue::double(51.0).expect("finite"))],
+                "{fault:?}"
+            );
+
+            assert_eq!(
+                parts.issues(),
+                &[ProjectionIssue::invalid("Targets[0]", detail)]
+            );
+
+            assert_eq!(
+                *observed.requests.lock().expect("not poisoned"),
+                ["/redfish/v1", CPU1, CPU2]
+            );
+        }
     }
 }

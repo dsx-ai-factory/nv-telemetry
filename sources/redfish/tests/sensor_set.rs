@@ -15,6 +15,7 @@ use nv_redfish_bmc_mock::Error;
 use nv_redfish_bmc_mock::Expect;
 use nv_redfish_bmc_mock::ExpectedRequest;
 use nv_telemetry_model::EndpointContext;
+use nv_telemetry_model::NumericValue;
 use nv_telemetry_model::Payload;
 use nv_telemetry_model::Timestamp;
 use nv_telemetry_redfish::SensorReadSet;
@@ -142,9 +143,10 @@ async fn a_target_that_does_not_decode_names_the_property() {
     let ProjectionIssueKind::Invalid { detail } = issue.kind() else {
         panic!("an invalid target, got {issue:?}");
     };
-    assert!(
-        detail.ends_with("did not match its schema at Reading"),
-        "{detail}"
+
+    assert_eq!(
+        detail,
+        "target not read (Protocol): Redfish response did not match its schema at Reading"
     );
     assert!(!detail.contains("secret-ish"), "{detail}");
 }
@@ -247,4 +249,95 @@ async fn a_spent_budget_ships_what_was_read_and_says_so() {
             "set read the first 1 of 2 targets: member budget spent"
         )]
     );
+}
+
+#[tokio::test]
+async fn a_target_missing_its_required_id_does_not_discard_its_sibling() {
+    let mut missing: serde_json::Value = serde_json::from_str(NOMINAL).expect("a sensor fixture");
+    missing
+        .as_object_mut()
+        .expect("a sensor object")
+        .remove("Id");
+
+    let acquired = run(
+        vec![Expect::get(CPU1, missing), Expect::get(CPU2, NOMINAL_CPU2)],
+        |set| set.with_fan_out(NonZeroUsize::MIN),
+        &[CPU1, CPU2],
+    )
+    .await
+    .expect("the other target answered");
+
+    assert_eq!(readings_count(&acquired), (1, 1));
+
+    let samples: Vec<_> = acquired
+        .batches()
+        .iter()
+        .flat_map(|batch| {
+            if let Payload::Readings(readings) = batch.payload() {
+                readings.samples()
+            } else {
+                &[]
+            }
+        })
+        .map(|sample| (sample.key().subject().id(), sample.value()))
+        .collect();
+
+    assert_eq!(
+        samples,
+        [("CPU2Temp", &NumericValue::double(51.0).expect("finite"))]
+    );
+
+    let [issue] = acquired.issues() else {
+        panic!("one issue, got {:?}", acquired.issues());
+    };
+
+    assert_eq!(issue.path(), "Targets[0]");
+
+    let ProjectionIssueKind::Invalid { detail } = issue.kind() else {
+        panic!("an invalid target, got {issue:?}");
+    };
+
+    assert_eq!(
+        detail,
+        "target not read (Protocol): Redfish response did not match its schema"
+    );
+
+    assert!(acquired
+        .batches()
+        .iter()
+        .all(|batch| batch.coverage().completeness() == nv_telemetry_model::Completeness::Partial));
+}
+
+#[tokio::test]
+async fn rejected_targets_and_an_unstarted_set_never_report_complete_empty_coverage() {
+    for (answers, members, expected_paths) in [
+        (
+            vec![refused(CPU1, 403), refused(CPU2, 404)],
+            2,
+            vec!["Targets[0]", "Targets[1]"],
+        ),
+        (vec![], 0, vec![TRUNCATED_WALK_LOCATOR]),
+    ] {
+        let acquired = run(
+            answers,
+            |set| {
+                set.with_fan_out(NonZeroUsize::MIN)
+                    .with_budget(WalkBudget::new(members, Duration::from_secs(30)))
+            },
+            &[CPU1, CPU2],
+        )
+        .await
+        .expect("device refusals and budget cuts are projection issues");
+
+        assert!(acquired.batches().is_empty());
+
+        assert_eq!(
+            acquired
+                .issues()
+                .iter()
+                .map(ProjectionIssue::path)
+                .collect::<Vec<_>>(),
+            expected_paths,
+        );
+    }
 }
