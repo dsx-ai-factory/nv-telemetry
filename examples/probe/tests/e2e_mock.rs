@@ -9,13 +9,17 @@
 //! admission stack, so one round carries all four payload kinds from four
 //! providers.
 
+use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
 use futures_util::StreamExt as _;
 use nv_redfish_bmc_mock::Bmc;
+use nv_redfish_bmc_mock::Error as MockError;
 use nv_redfish_bmc_mock::Expect;
+use nv_redfish_bmc_mock::ExpectedRequest;
 use nv_telemetry_model::EndpointContext;
 use nv_telemetry_model::FailureClass;
 use nv_telemetry_model::Outcome;
@@ -38,11 +42,14 @@ use nv_telemetry_orchestration::StreamNeed;
 use nv_telemetry_orchestration::StreamUnit;
 use nv_telemetry_probe::BmcTransport;
 use nv_telemetry_redfish::ChassisRead;
+use nv_telemetry_redfish::EventFrames;
 use nv_telemetry_redfish::EventStream;
 use nv_telemetry_redfish::FirmwareRead;
 use nv_telemetry_redfish::LogRead;
 use nv_telemetry_redfish::RedfishService;
+use nv_telemetry_redfish::RedfishTransport;
 use nv_telemetry_redfish::SensorRead;
+use nv_telemetry_redfish::TransportFault;
 use serde_json::json;
 use serde_json::Value as Json;
 
@@ -81,6 +88,32 @@ impl Clock for TokioClock {
 
     fn instant(&self) -> Instant {
         tokio::time::Instant::now().into_std()
+    }
+}
+
+/// Records the immutable client generation used for each request.
+struct CredentialGeneration {
+    inner: BmcTransport<Bmc<MockError>>,
+    generation: u8,
+    requests: Arc<Mutex<Vec<(u8, String)>>>,
+}
+
+impl RedfishTransport for CredentialGeneration {
+    async fn get(&self, uri: &str) -> Result<Json, TransportFault> {
+        self.requests
+            .lock()
+            .expect("not poisoned")
+            .push((self.generation, uri.to_owned()));
+
+        self.inner.get(uri).await
+    }
+
+    async fn events(
+        &self,
+        uri: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<EventFrames, TransportFault> {
+        self.inner.events(uri, last_event_id).await
     }
 }
 
@@ -443,4 +476,129 @@ fn event_scope(report: &AcquisitionReport, entry_id: &str) -> Vec<String> {
     assert_eq!(logs.records().len(), 1);
     assert_eq!(logs.records()[0].entry_id(), Some(entry_id));
     scope.scope().to_vec()
+}
+
+#[tokio::test(start_paused = true)]
+async fn authentication_refusals_release_slots_and_caller_replacement_recovers() {
+    assert_credential_recovery(401, FailureClass::Authentication).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn forbidden_resources_release_slots_and_caller_replacement_recovers() {
+    assert_credential_recovery(403, FailureClass::Unsupported).await;
+}
+
+async fn assert_credential_recovery(status: u16, class: FailureClass) {
+    let endpoint = EndpointContext::builder()
+        .endpoint_id("bmc-recovery")
+        .build()
+        .expect("a valid endpoint");
+
+    let plan = mixed_plan(&endpoint);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (collector, mut reports) = collector();
+    let mut expected = Vec::new();
+
+    // Client credentials belong to the caller. A scheduled poll uses the same
+    // client until the caller retires the endpoint and installs the replacement
+    // service.
+    for generation in 1..=2 {
+        let bmc = Arc::new(Bmc::<MockError>::default());
+        bmc.expect(Expect::get(SERVICE_ROOT, SERVICE_ROOT_FIXTURE));
+        expected.push((generation, SERVICE_ROOT.to_owned()));
+
+        for _ in 0..2 {
+            if generation == 1 {
+                bmc.expect(Expect {
+                    request: ExpectedRequest::Get {
+                        id: SENSOR.to_owned().into(),
+                    },
+                    response: Err(MockError::HttpStatus(status)),
+                });
+            } else {
+                bmc.expect(Expect::get(SENSOR, SENSOR_FIXTURE));
+            }
+
+            expected.push((generation, SENSOR.to_owned()));
+
+            if generation == 1 && status == 401 {
+                bmc.expect(Expect::get(SERVICE_ROOT, SERVICE_ROOT_FIXTURE));
+                expected.push((generation, SERVICE_ROOT.to_owned()));
+            }
+
+            bmc.expect(Expect::get(CHASSIS, CHASSIS_FIXTURE));
+            expected.push((generation, CHASSIS.to_owned()));
+        }
+
+        let service = Arc::new(RedfishService::new(CredentialGeneration {
+            inner: BmcTransport::new(bmc),
+            generation,
+            requests: Arc::clone(&requests),
+        }));
+
+        let sensor = Arc::new(SensorRead::new(
+            endpoint.clone(),
+            SENSOR,
+            Arc::clone(&service),
+        ));
+
+        let chassis = Arc::new(ChassisRead::new(endpoint.clone(), CHASSIS, service));
+
+        collector
+            .add(
+                EndpointUnits::new(EndpointPolicy::default().with_max_in_flight(NonZeroU32::MIN))
+                    .with_polls([
+                        PollUnit::new(plan.polls()[0].clone(), sensor),
+                        PollUnit::new(plan.polls()[1].clone(), chassis),
+                    ]),
+            )
+            .expect("the endpoint generation is collected");
+
+        for round in 0..2 {
+            let sensor = report(&mut reports, "sensor attempt").await;
+            let expected_time = Duration::from_secs(30 * (u64::from(generation) - 1 + round));
+
+            assert_eq!(offset(sensor.status().started_at()), expected_time);
+            assert_eq!(sensor.status().provider(), SensorRead::<()>::PROVIDER);
+            assert_eq!(sensor.status().duration_nanos(), Some(0));
+
+            if generation == 1 {
+                assert_eq!(sensor.status().outcome(), Outcome::Failed);
+                assert_eq!(sensor.status().failure_class(), Some(class));
+                assert_eq!(sensor.status().retryable(), Some(false));
+                assert!(sensor.batches().is_empty());
+            } else {
+                assert_eq!(sensor.status().outcome(), Outcome::Succeeded);
+                assert!(sensor
+                    .batches()
+                    .iter()
+                    .any(|batch| matches!(batch.payload(), Payload::Readings(_))));
+            }
+
+            let chassis = report(&mut reports, "the next endpoint slot").await;
+
+            assert_eq!(offset(chassis.status().started_at()), expected_time);
+            assert_eq!(chassis.status().provider(), ChassisRead::<()>::PROVIDER);
+            assert_eq!(chassis.status().outcome(), Outcome::Succeeded);
+            assert_eq!(chassis.status().duration_nanos(), Some(0));
+            assert!(chassis
+                .batches()
+                .iter()
+                .any(|batch| matches!(batch.payload(), Payload::Inventory(_))));
+        }
+
+        assert_eq!(*requests.lock().expect("not poisoned"), expected);
+        assert!(collector.remove(endpoint.endpoint_id()));
+
+        let Some(Collected::Retired(retired)) = reports.next().await else {
+            panic!("the generation retires after its final report");
+        };
+
+        assert_eq!(retired, endpoint);
+    }
+
+    collector.shutdown();
+
+    assert!(reports.next().await.is_none());
+    assert_eq!(*requests.lock().expect("not poisoned"), expected);
 }
