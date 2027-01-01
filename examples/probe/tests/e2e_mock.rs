@@ -334,8 +334,8 @@ async fn a_mocked_endpoint_polls_all_providers_end_to_end() {
     );
 }
 
-async fn acquire_nico_sensor_set(nico_uri: &str, missing_uri: &str, zero_uri: &str) -> Acquired {
-    const FIXTURE: &str = include_str!("../fixtures/nico-threshold.json");
+async fn acquire_sensor_set(fixture_uri: &str, missing_uri: &str, zero_uri: &str) -> Acquired {
+    const FIXTURE: &str = include_str!("../fixtures/sensor-thresholds.json");
 
     let fixture: Json = serde_json::from_str(FIXTURE).unwrap();
 
@@ -363,7 +363,7 @@ async fn acquire_nico_sensor_set(nico_uri: &str, missing_uri: &str, zero_uri: &s
     let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
     let service = service(&bmc);
 
-    bmc.expect(Expect::get(nico_uri, FIXTURE));
+    bmc.expect(Expect::get(fixture_uri, FIXTURE));
     bmc.expect(Expect::get(missing_uri, missing.to_string()));
     bmc.expect(Expect::get(zero_uri, zero.to_string()));
 
@@ -372,7 +372,7 @@ async fn acquire_nico_sensor_set(nico_uri: &str, missing_uri: &str, zero_uri: &s
         .build()
         .unwrap();
 
-    let set = SensorReadSet::new(endpoint, [nico_uri, missing_uri, zero_uri], service)
+    let set = SensorReadSet::new(endpoint, [fixture_uri, missing_uri, zero_uri], service)
         .with_fan_out(NonZeroUsize::MIN);
 
     acquire(&set, Timestamp::new(BASE_SECONDS, 0).unwrap())
@@ -400,12 +400,12 @@ fn state_value<'a>(row: AcquisitionSignal<'a>, name: &str) -> Option<&'a Value> 
 }
 
 #[tokio::test]
-async fn sensor_acquisition_preserves_nico_thresholds_scope_and_missing_values() {
-    const NICO: &str = "/redfish/v1/Chassis/powershelf/Sensors/Temp_1";
+async fn sensor_acquisition_preserves_thresholds_scope_and_missing_values() {
+    const FIXTURE_URI: &str = "/redfish/v1/Chassis/powershelf/Sensors/Temp_1";
     const MISSING: &str = "/redfish/v1/Chassis/missing/Sensors/Temp_1";
     const ZERO: &str = "/redfish/v1/Chassis/zero/Sensors/Temp_1";
 
-    let acquired = acquire_nico_sensor_set(NICO, MISSING, ZERO).await;
+    let acquired = acquire_sensor_set(FIXTURE_URI, MISSING, ZERO).await;
     let batches = acquired.batches();
     let mut reversed = batches.to_vec();
 
@@ -425,7 +425,7 @@ async fn sensor_acquisition_preserves_nico_thresholds_scope_and_missing_values()
             .unwrap()
     };
 
-    let nico = row("powershelf");
+    let sensor = row("powershelf");
     let missing = row("missing");
     let zero = row("zero");
     let number = |value| NumericValue::double(value).unwrap();
@@ -437,7 +437,7 @@ async fn sensor_acquisition_preserves_nico_thresholds_scope_and_missing_values()
     let upper_fatal = "threshold.upper-fatal";
 
     let cases = [
-        (nico, NICO, Some("CPU"), "Warning", Some(42.5)),
+        (sensor, FIXTURE_URI, Some("CPU"), "Warning", Some(42.5)),
         (missing, MISSING, None, "Critical", None),
         (zero, ZERO, Some("Intake"), "OK", Some(0.0)),
     ];
@@ -462,13 +462,13 @@ async fn sensor_acquisition_preserves_nico_thresholds_scope_and_missing_values()
         assert!(samples.eq(reading.map(number)));
     }
 
-    let attributes = nico.inventory()[0].attributes().unwrap();
+    let attributes = sensor.inventory()[0].attributes().unwrap();
     let reading_type = attributes.get("reading-type").map(Value::kind);
 
     assert_eq!(reading_type, Some(ValueKind::String("Temperature")));
-    assert_eq!(nico.signal().descriptor().unit(), Some("Cel"));
+    assert_eq!(sensor.signal().descriptor().unit(), Some("Cel"));
 
-    let range = nico.signal().descriptor().range().unwrap();
+    let range = sensor.signal().descriptor().range().unwrap();
 
     assert_eq!(range.min(), Some(&number(1.0)));
     assert_eq!(range.max(), Some(&number(2.0)));
@@ -482,7 +482,7 @@ async fn sensor_acquisition_preserves_nico_thresholds_scope_and_missing_values()
         ("threshold.upper-caution", 1.7),
         ("threshold.lower-caution", 1.3),
     ] {
-        assert_eq!(state_value(nico, name), Some(&threshold(value)), "{name}");
+        assert_eq!(state_value(sensor, name), Some(&threshold(value)), "{name}");
     }
 
     let activation = Value::map([(
