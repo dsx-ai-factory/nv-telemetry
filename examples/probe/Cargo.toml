@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 url.workspace = true
 
 [dev-dependencies]
+nv-telemetry-export.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 

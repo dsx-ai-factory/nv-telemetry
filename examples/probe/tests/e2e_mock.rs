@@ -9,6 +9,7 @@
 //! admission stack, so one round carries all four payload kinds from four
 //! providers.
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,11 +17,16 @@ use std::time::Instant;
 use futures_util::StreamExt as _;
 use nv_redfish_bmc_mock::Bmc;
 use nv_redfish_bmc_mock::Expect;
+use nv_telemetry_export::acquisition_signals;
+use nv_telemetry_export::AcquisitionSignal;
 use nv_telemetry_model::EndpointContext;
 use nv_telemetry_model::FailureClass;
+use nv_telemetry_model::NumericValue;
 use nv_telemetry_model::Outcome;
 use nv_telemetry_model::Payload;
 use nv_telemetry_model::Timestamp;
+use nv_telemetry_model::Value;
+use nv_telemetry_model::ValueKind;
 use nv_telemetry_orchestration::plan;
 use nv_telemetry_orchestration::AcquisitionReport;
 use nv_telemetry_orchestration::Clock;
@@ -43,6 +49,9 @@ use nv_telemetry_redfish::FirmwareRead;
 use nv_telemetry_redfish::LogRead;
 use nv_telemetry_redfish::RedfishService;
 use nv_telemetry_redfish::SensorRead;
+use nv_telemetry_redfish::SensorReadSet;
+use nv_telemetry_source::acquire;
+use nv_telemetry_source::Acquired;
 use serde_json::json;
 use serde_json::Value as Json;
 
@@ -323,6 +332,168 @@ async fn a_mocked_endpoint_polls_all_providers_end_to_end() {
         report.batches().is_empty(),
         "a failed request emits no batch"
     );
+}
+
+async fn acquire_sensor_set(fixture_uri: &str, missing_uri: &str, zero_uri: &str) -> Acquired {
+    const FIXTURE: &str = include_str!("../fixtures/sensor-thresholds.json");
+
+    let fixture: Json = serde_json::from_str(FIXTURE).unwrap();
+
+    let mut missing = fixture.clone();
+    let mut zero = fixture;
+    missing["@odata.id"] = json!(missing_uri);
+    missing["Status"]["Health"] = json!("Critical");
+    missing["Thresholds"] = json!({"UpperCritical": {"Activation": "Increasing"}});
+    let fields = missing.as_object_mut().unwrap();
+    for name in [
+        "Reading",
+        "PhysicalContext",
+        "ReadingRangeMin",
+        "ReadingRangeMax",
+    ] {
+        fields.remove(name);
+    }
+
+    zero["@odata.id"] = json!(zero_uri);
+    zero["Reading"] = json!(0.0);
+    zero["PhysicalContext"] = json!("Intake");
+    zero["Status"]["Health"] = json!("OK");
+    zero["Thresholds"] = json!({"UpperCritical": {"Reading": 0.0}});
+
+    let bmc = Arc::new(Bmc::<nv_redfish_bmc_mock::Error>::default());
+    let service = service(&bmc);
+
+    bmc.expect(Expect::get(fixture_uri, FIXTURE));
+    bmc.expect(Expect::get(missing_uri, missing.to_string()));
+    bmc.expect(Expect::get(zero_uri, zero.to_string()));
+
+    let endpoint = EndpointContext::builder()
+        .endpoint_id("bmc-lab-07")
+        .build()
+        .unwrap();
+
+    let set = SensorReadSet::new(endpoint, [fixture_uri, missing_uri, zero_uri], service)
+        .with_fan_out(NonZeroUsize::MIN);
+
+    acquire(&set, Timestamp::new(BASE_SECONDS, 0).unwrap())
+        .await
+        .unwrap()
+}
+
+fn acquisition_row_fields(row: AcquisitionSignal<'_>) -> impl Eq + std::fmt::Debug + '_ {
+    let signal = row.signal();
+
+    (
+        signal.descriptor(),
+        signal.samples(),
+        row.states(),
+        row.unfaceted_states(),
+        row.inventory(),
+    )
+}
+
+fn state_value<'a>(row: AcquisitionSignal<'a>, name: &str) -> Option<&'a Value> {
+    row.states()
+        .iter()
+        .find(|state| state.name() == name)
+        .map(|state| state.value())
+}
+
+#[tokio::test]
+async fn sensor_acquisition_preserves_thresholds_scope_and_missing_values() {
+    const FIXTURE_URI: &str = "/redfish/v1/Chassis/powershelf/Sensors/Temp_1";
+    const MISSING: &str = "/redfish/v1/Chassis/missing/Sensors/Temp_1";
+    const ZERO: &str = "/redfish/v1/Chassis/zero/Sensors/Temp_1";
+
+    let acquired = acquire_sensor_set(FIXTURE_URI, MISSING, ZERO).await;
+    let batches = acquired.batches();
+    let mut reversed = batches.to_vec();
+
+    reversed.reverse();
+
+    let view = acquisition_signals(batches);
+    let reverse_view = acquisition_signals(&reversed);
+    let ordered = view.signals().map(acquisition_row_fields);
+    let reordered = reverse_view.signals().map(acquisition_row_fields);
+
+    assert_eq!(ordered.collect::<Vec<_>>(), reordered.collect::<Vec<_>>());
+    assert_eq!(view.signals().count(), 3);
+
+    let row = |scope| {
+        view.signals()
+            .find(|row| row.signal().descriptor().key().subject().scope() == [scope])
+            .unwrap()
+    };
+
+    let sensor = row("powershelf");
+    let missing = row("missing");
+    let zero = row("zero");
+    let number = |value| NumericValue::double(value).unwrap();
+
+    let threshold =
+        |value| Value::map([("reading".to_owned(), Value::double(value).unwrap())]).unwrap();
+
+    let upper_critical = "threshold.upper-critical";
+    let upper_fatal = "threshold.upper-fatal";
+
+    let cases = [
+        (sensor, FIXTURE_URI, Some("CPU"), "Warning", Some(42.5)),
+        (missing, MISSING, None, "Critical", None),
+        (zero, ZERO, Some("Intake"), "OK", Some(0.0)),
+    ];
+
+    for (row, uri, context, health, reading) in cases {
+        let signal = row.signal();
+        let descriptor = signal.descriptor();
+
+        let [inventory] = row.inventory() else {
+            panic!("expected one inventory item for {uri}")
+        };
+
+        let attributes = inventory.attributes().unwrap();
+        let actual_context = attributes.get("physical-context").map(Value::kind);
+        let actual_health = state_value(row, "health").map(Value::kind);
+        let samples = signal.samples().iter().map(|sample| *sample.value());
+
+        assert_eq!(descriptor.key().subject().id(), "Sensor0");
+        assert_eq!(inventory.source_key(), Some(uri));
+        assert_eq!(actual_context, context.map(ValueKind::String));
+        assert_eq!(actual_health, Some(ValueKind::String(health)));
+        assert!(samples.eq(reading.map(number)));
+    }
+
+    let attributes = sensor.inventory()[0].attributes().unwrap();
+    let reading_type = attributes.get("reading-type").map(Value::kind);
+
+    assert_eq!(reading_type, Some(ValueKind::String("Temperature")));
+    assert_eq!(sensor.signal().descriptor().unit(), Some("Cel"));
+
+    let range = sensor.signal().descriptor().range().unwrap();
+
+    assert_eq!(range.min(), Some(&number(1.0)));
+    assert_eq!(range.max(), Some(&number(2.0)));
+    assert_eq!(missing.signal().descriptor().range(), None);
+
+    for (name, value) in [
+        (upper_fatal, 1.9),
+        ("threshold.lower-fatal", 1.1),
+        (upper_critical, 1.8),
+        ("threshold.lower-critical", 1.2),
+        ("threshold.upper-caution", 1.7),
+        ("threshold.lower-caution", 1.3),
+    ] {
+        assert_eq!(state_value(sensor, name), Some(&threshold(value)), "{name}");
+    }
+
+    let activation = Value::map([(
+        "activation".to_owned(),
+        Value::string("Increasing").unwrap(),
+    )])
+    .unwrap();
+
+    assert_eq!(state_value(missing, upper_critical), Some(&activation));
+    assert_eq!(state_value(missing, upper_fatal), None);
+    assert_eq!(state_value(zero, upper_critical), Some(&threshold(0.0)));
 }
 
 const EVENT_SERVICE: &str = "/redfish/v1/EventService";

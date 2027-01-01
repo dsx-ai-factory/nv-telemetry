@@ -1,15 +1,29 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use nv_telemetry_model::Completeness;
+use nv_telemetry_model::Coverage;
+use nv_telemetry_model::EndpointContext;
+use nv_telemetry_model::Inventory;
+use nv_telemetry_model::InventoryItem;
 use nv_telemetry_model::NumericValue;
+use nv_telemetry_model::ObservationBatch;
+use nv_telemetry_model::ObservationWindow;
+use nv_telemetry_model::Origin;
+use nv_telemetry_model::Payload;
 use nv_telemetry_model::Reading;
 use nv_telemetry_model::Readings;
 use nv_telemetry_model::SignalDescriptor;
 use nv_telemetry_model::SignalKey;
+use nv_telemetry_model::StateObservation;
+use nv_telemetry_model::States;
 use nv_telemetry_model::Subject;
 use nv_telemetry_model::Timestamp;
+use nv_telemetry_model::Value;
 
+use crate::acquisition_signals;
 use crate::signals;
+use crate::AcquisitionSignal;
 use crate::Unit;
 
 fn key(id: &str, facet: Option<&str>) -> SignalKey {
@@ -193,4 +207,154 @@ fn units_sort_into_unknown_unity_and_ucum() {
     // Dimensionless in UCUM, but not the schema's way of writing a count.
     classified(Some("{packet}"), Unit::Ucum("{packet}"));
     classified(Some("10"), Unit::Ucum("10"));
+}
+
+fn test_batch(payload: Payload) -> ObservationBatch {
+    let endpoint = EndpointContext::builder().endpoint_id("bmc");
+    let origin = Origin::builder().provider("test").request_class("read");
+    let window = ObservationWindow::builder().start(Timestamp::new(100, 0).unwrap());
+    let coverage = Coverage::builder().completeness(Completeness::Partial);
+
+    ObservationBatch::builder()
+        .endpoint(endpoint.build().unwrap())
+        .origin(origin.build().unwrap())
+        .window(window.build().unwrap())
+        .coverage(coverage.build().unwrap())
+        .payload(payload)
+        .build()
+        .unwrap()
+}
+
+fn state(key: &SignalKey, name: &str, value: Value, time: i64) -> StateObservation {
+    let builder = StateObservation::builder()
+        .subject(key.subject().clone())
+        .name(name)
+        .value(value)
+        .observed_at(Timestamp::new(time, 0).unwrap());
+
+    match key.facet() {
+        Some(facet) => builder.facet(facet),
+        None => builder,
+    }
+    .build()
+    .unwrap()
+}
+
+fn acquisition_row_fields(row: AcquisitionSignal<'_>) -> impl Eq + std::fmt::Debug + '_ {
+    let signal = row.signal();
+
+    (
+        signal.descriptor(),
+        signal.samples(),
+        row.states(),
+        row.unfaceted_states(),
+        row.inventory(),
+    )
+}
+
+#[test]
+fn acquisition_keeps_samples_and_joined_metadata_when_batches_are_reordered() {
+    let plain = key("psu", None);
+    let power = key("psu", Some("power"));
+    let energy = key("psu", Some("energy"));
+
+    let threshold = "threshold.upper-critical";
+
+    let raw = [
+        state(&plain, "health", Value::string("Warning").unwrap(), 101),
+        state(&plain, "status", Value::string("Enabled").unwrap(), 101),
+        state(&plain, threshold, Value::int(0), 101),
+    ];
+
+    let watts = [
+        state(&power, threshold, Value::int(100), 101),
+        state(&power, threshold, Value::int(110), 102),
+    ];
+
+    let watt_hours = state(&energy, threshold, Value::int(7), 101);
+    let states = |facts| Payload::States(States::builder().observations(facts).build().unwrap());
+
+    let mut first_states = raw.to_vec();
+    first_states.extend([watts[0].clone(), watt_hours.clone()]);
+
+    let items = ["/first", "/second"].map(|uri| {
+        let item = InventoryItem::builder()
+            .subject(plain.subject().clone())
+            .source_key(uri);
+
+        item.build().unwrap()
+    });
+
+    let inventory =
+        |item| Payload::Inventory(Inventory::builder().items(vec![item]).build().unwrap());
+
+    let zero = sample(plain.clone(), 0);
+    let low = sample(power.clone(), 1);
+    let high = sample(power.clone(), 60);
+
+    let batches = [
+        Payload::Readings(readings(
+            vec![
+                descriptor(plain.clone(), None),
+                descriptor(power.clone(), Some("W")),
+                descriptor(energy.clone(), Some("kW.h")),
+                descriptor(key("other", None), None),
+            ],
+            vec![zero.clone(), high.clone()],
+        )),
+        states(first_states),
+        inventory(items[0].clone()),
+        Payload::Readings(readings(
+            vec![descriptor(power.clone(), Some("kW"))],
+            vec![low.clone()],
+        )),
+        states(vec![watts[1].clone()]),
+        inventory(items[1].clone()),
+    ]
+    .map(test_batch);
+
+    let mut reversed = batches.clone();
+    reversed.reverse();
+
+    let view = acquisition_signals(&batches);
+    let reverse_view = acquisition_signals(&reversed);
+    let rows: Vec<_> = view.signals().collect();
+
+    let ordered = rows.iter().copied().map(acquisition_row_fields);
+    let reordered = reverse_view.signals().map(acquisition_row_fields);
+
+    assert_eq!(ordered.collect::<Vec<_>>(), reordered.collect::<Vec<_>>());
+    assert_eq!(rows.len(), 5);
+
+    let row = rows.iter().find(|row| row.inventory().is_empty()).unwrap();
+
+    assert_eq!(row.signal().descriptor().key().subject().id(), "other");
+
+    let same_states = |actual: &[&StateObservation], expected: &[StateObservation]| {
+        actual.len() == expected.len() && expected.iter().all(|state| actual.contains(&state))
+    };
+
+    let cases: [(_, _, &[_], &[_]); 4] = [
+        (&plain, None, &[zero], &raw),
+        (&power, Some("W"), &[high], &watts),
+        (&power, Some("kW"), &[low], &watts),
+        (&energy, Some("kW.h"), &[], &[watt_hours]),
+    ];
+
+    for (key, unit, samples, states) in cases {
+        let row = rows
+            .iter()
+            .find(|row| {
+                let signal = row.signal();
+                let descriptor = signal.descriptor();
+
+                descriptor.key() == key && descriptor.unit() == unit && signal.samples() == samples
+            })
+            .expect("each descriptor occurrence keeps its samples");
+
+        assert!(same_states(row.states(), states));
+        assert!(same_states(row.unfaceted_states(), &raw));
+        assert_eq!(row.inventory().len(), items.len());
+        assert!(items.iter().all(|item| row.inventory().contains(&item)));
+    }
 }
